@@ -135,7 +135,10 @@ sealed partial class ParticleConverter
 		switch ( field )
 		{
 			case 0: source.Position = true; break;
-			case 2: source.VelocityScale = op.Number( "m_flScale", 1 ); break;
+			case 2:
+				if ( operators.Any( o => o.Text( "_class" ) == "C_OP_BasicMovement" ) || data.Entries( "m_Children" ).Any() )
+					source.VelocityScale = op.Number( "m_flScale", 1 );
+				break;
 			case 3: source.Size = op.Number( "m_flScale", 1 ); break;
 			case 6:
 				source.Tint = op.Number( "m_flScale", 1 );

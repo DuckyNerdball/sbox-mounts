@@ -8,6 +8,7 @@ namespace SourceEngine2.Base;
 sealed class ParticleFade : ParticleController
 {
 	[Property] public ParticleFloat Opacity { get; set; } = 1;
+	[Property] public Curve? CollectionAlpha { get; set; }
 	[Property] public ParticleFloat Scale { get; set; } = 1;
 	[Property] public ParticleFloat In { get; set; }
 	[Property] public ParticleFloat Out { get; set; }
@@ -29,8 +30,20 @@ sealed class ParticleFade : ParticleController
 
 	float GetOpacity( Particle p ) => overrides is not null && overrides.TryGetValue( p, out var alpha ) ? alpha : Opacity.Evaluate( p, 3 );
 
+	float elapsed;
+	float alpha = 1;
+
+	protected override void OnBeforeStep( float delta )
+	{
+		if ( CollectionAlpha is not { } curve ) return;
+		elapsed += delta;
+		alpha = curve.Evaluate( elapsed );
+	}
+
 	protected override void OnDisabled()
 	{
+		elapsed = 0;
+		alpha = 1;
 		overrides?.Clear();
 		base.OnDisabled();
 	}
@@ -52,7 +65,7 @@ sealed class ParticleFade : ParticleController
 			opacity = float.Lerp( EndAlpha, opacity, t );
 		}
 		else if ( a > 0 && age < a ) opacity = float.Lerp( StartAlpha, opacity, Smooth( age / a ) );
-		p.Alpha = opacity * Scale.Evaluate( p, 4 );
+		p.Alpha = opacity * Scale.Evaluate( p, 4 ) * alpha;
 	}
 
 	static float Smooth( float t ) => t * t * (3 - 2 * t);

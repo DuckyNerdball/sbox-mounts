@@ -68,14 +68,15 @@ sealed class WeaponSound : SoundEvent
 
 	internal Loop PlayLoop( GameObject source ) => new( Play( source.WorldPosition, source ), Release?.Duration ?? 0 );
 
-	internal SoundHandle Play( Vector3 position, GameObject source = null, bool held = false )
+	internal SoundHandle Play( Vector3 position, GameObject source = null, bool held = false, float travelTime = 0 )
 	{
-		foreach ( var layer in Layers ) layer.Play( position, source, held );
+		foreach ( var layer in Layers ) layer.Play( position, source, held, travelTime );
 
 		// CS2 offsets are relative to the player origin. Loose weapons and world effects already have an emitter.
 		var offset = held ? Offset : Vector3.Zero;
 		var origin = source.IsValid() ? source.WorldTransform.PointToWorld( offset ) : position;
-		var handle = Delay > 0 ? PlayDelayed( origin ) : Sound.Play( this, origin, Envelope?.Duration ?? 0 );
+		var delay = Delay + travelTime;
+		var handle = delay > 0 ? PlayDelayed( origin, delay ) : Sound.Play( this, origin, Envelope?.Duration ?? 0 );
 		if ( !handle.IsValid() ) return handle;
 		handle.Reverb = RoomMix;
 		if ( Envelope is { } envelope ) handle.Fadein = envelope.Curve;
@@ -150,11 +151,11 @@ sealed class WeaponSound : SoundEvent
 		handle.SpacialBlend = spatial.Clamp( 0, 1 );
 	}
 
-	SoundHandle PlayDelayed( Vector3 position )
+	SoundHandle PlayDelayed( Vector3 position, float delay )
 	{
 		// Schedule the delay on the audio sampler so it survives the source being removed.
 		var file = Sounds[Game.Random.Next( Sounds.Count )];
-		var handle = Sound.PlayFile( file, Volume.GetValue(), Pitch.GetValue(), delay: Delay, fadeInTime: Envelope?.Duration ?? 0 );
+		var handle = Sound.PlayFile( file, Volume.GetValue(), Pitch.GetValue(), delay: delay, fadeInTime: Envelope?.Duration ?? 0 );
 		if ( !handle.IsValid() ) return handle;
 		handle.Position = position;
 		handle.Distance = Distance;

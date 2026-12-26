@@ -1,12 +1,44 @@
 using Sandbox;
 using System;
 using System.Linq;
+using KV = System.Collections.Generic.Dictionary<string, object>;
 using static SourceEngine2.Base.ParticleData;
 
 namespace SourceEngine2.Base;
 
 sealed partial class ParticleConverter
 {
+	void ConfigureSpawnForce( GameObject go, KV op )
+	{
+		if ( op.Index( "m_nCP", -1 ) > 0 ) return;
+		var vector = op.Input( "m_vForce" );
+		float duration = 0;
+		bool Axis( string key, out float scale )
+		{
+			scale = 0;
+			var input = vector.Input( key );
+			if ( input is null || input.Text( "m_nType" ) == "PF_TYPE_LITERAL" ) return vector.Number( key ) == 0;
+			if ( input.Text( "m_nMapType" ) != "PF_MAP_TYPE_MULT" || SpawnDuration( input ) is not { } seconds
+				|| seconds <= 0 || (duration > 0 && duration != seconds) ) return false;
+			duration = seconds;
+			scale = input.Number( "m_flMultFactor", 1 );
+			return true;
+		}
+
+		if ( !Axis( "m_FloatComponentX", out var x ) || !Axis( "m_FloatComponentY", out var y )
+			|| !Axis( "m_FloatComponentZ", out var z ) || duration <= 0 ) return;
+		var force = go.AddComponent<ParticleAcceleration>();
+		force.SpawnDuration = duration;
+		force.Acceleration = new Vector3( x, y, z );
+		force.Scale = op.Value( "m_flForceScale", 1 );
+		force.Local = op.Index( "m_nCP", -1 ) == 0;
+	}
+
+	// Sphere emitters normally add radial speed after ParticleCreated. A warp needs it earlier.
+	bool WarpRadialSpeed( KV op ) => op.Number( "m_fRadiusMax" ) > 0
+		&& (op.Number( "m_fSpeedMin" ) != 0 || op.Number( "m_fSpeedMax" ) != 0)
+		&& initializers.Any( i => i.Text( "_class" ) == "C_INIT_PositionWarp" );
+
 	void ConfigureInitializers( GameObject go, ParticleEffect effect )
 	{
 		// Components subscribe to ParticleCreated in reverse order on activation.
@@ -16,6 +48,15 @@ sealed partial class ParticleConverter
 			var op = initializers[i];
 			switch ( op.Text( "_class" ) )
 			{
+				case "C_INIT_AgeNoise":
+					var age = go.AddComponent<ParticleAgeNoise>();
+					age.Range = new( op.Number( "m_flAgeMin" ), op.Number( "m_flAgeMax", 1 ) );
+					age.SpatialFrequency = op.Number( "m_flNoiseScaleLoc", 1 );
+					age.TemporalFrequency = op.Number( "m_flNoiseScale", 1 );
+					age.Offset = op.Vector( "m_vecOffsetLoc" ) * age.SpatialFrequency + Vector3.One * (op.Number( "m_flOffset" ) * age.TemporalFrequency);
+					age.Absolute = op.Flag( "m_bAbsVal" );
+					age.Invert = op.Flag( "m_bAbsValInv" );
+					break;
 				case "C_INIT_CreationNoise" when op.Index( "m_nFieldOutput", 3 ) == 3:
 					var size = go.AddComponent<ParticleSizeNoise>();
 					size.Diameter = new( op.Number( "m_flOutputMin" ) * 2, op.Number( "m_flOutputMax", 1 ) * 2 );
@@ -24,7 +65,26 @@ sealed partial class ParticleConverter
 					size.WorldFrequency = op.Number( "m_flWorldTimeScale" );
 					size.Offset = op.Vector( "m_vecOffsetLoc" ) * size.SpatialFrequency + Vector3.One * (op.Number( "m_flOffset" ) * size.TemporalFrequency);
 					break;
-				case "C_INIT_InitFloat" when op.Index( "m_nOutputField", 3 ) == 3:
+				case "C_INIT_InitFloat" when op.Index( "m_nOutputField", 3 ) is 1 or 3:
+					var input = op.Input( "m_InputValue" );
+					var lifetime = op.Index( "m_nOutputField", 3 ) == 1;
+					var attribute = input.Text( "m_nType" ) == "PF_TYPE_PARTICLE_FLOAT" ? input.Index( "m_nScalarAttribute" ) : -1;
+					var fromParticle = attribute == (lifetime ? 3 : 1);
+					if ( (fromParticle ? MappingCurve( input ) : CollectionCurve( input )) is { } curve
+						&& (ScalesValue( op ) || op.Text( "m_nSetMethod" ) is null) )
+					{
+						var growth = go.AddComponent<ParticleGrowth>();
+						growth.Value = OverLife( curve );
+						growth.Lifetime = lifetime;
+						growth.FromParticle = fromParticle;
+						growth.Multiply = ScalesValue( op );
+					}
+					else if ( !lifetime && ScalesValue( op ) && input.Text( "m_nType" ) is "PF_TYPE_RANDOM_UNIFORM" or "PF_TYPE_RANDOM_BIASED" )
+						go.AddComponent<ParticleGrowth>().Value = op.Value( "m_InputValue" );
+					else if ( !lifetime && ScalesValue( op ) && input.Text( "m_nType" ) == "PF_TYPE_PARTICLE_FLOAT" )
+						ConfigureGrowth( effect, input );
+					else if ( !lifetime ) ConfigureByIndex( effect, op );
+					break;
 				case "C_INIT_RemapParticleCountToScalar":
 					ConfigureByIndex( effect, op );
 					break;
@@ -53,6 +113,12 @@ sealed partial class ParticleConverter
 				case "C_INIT_PositionPlaceOnGround":
 					var placement = go.AddComponent<ParticleGroundPlacement>();
 					placement.Distance = ControlValue( op.Input( "m_flMaxTraceLength" ) ) ?? op.Number( "m_flMaxTraceLength", 128 );
+					placement.Targets = op.Text( "m_nTraceSet" ) switch
+					{
+						"PARTICLE_TRACE_SET_STATIC" => ParticleGroundPlacement.TraceSet.Static,
+						"PARTICLE_TRACE_SET_STATIC_AND_KEYFRAMED" => ParticleGroundPlacement.TraceSet.StaticAndKeyframed,
+						_ => ParticleGroundPlacement.TraceSet.All
+					};
 					placement.OnMiss = op.Text( "m_nTraceMissBehavior" ) switch
 					{
 						"PARTICLE_TRACE_MISS_BEHAVIOR_KILL" => ParticleGroundPlacement.TraceMiss.Kill,
@@ -63,6 +129,17 @@ sealed partial class ParticleConverter
 					placement.Offset = op.Number( "m_flOffset" );
 					placement.RadiusOffset = op.Number( "m_flOffsetByRadiusFactor" );
 					placement.AlignToNormal = op.Flag( "m_bSetNormal" );
+					placement.TraceAlongNormal = op.Flag( "m_bTraceAlongNormal" );
+					break;
+				case "C_INIT_PositionWarp":
+					var warp = go.AddComponent<ParticlePositionWarp>();
+					warp.Origin = Point( op.Index( "m_nControlPointNumber" ) );
+					warp.Minimum = op.Vector( "m_vecWarpMin", Vector3.One );
+					warp.Maximum = op.Vector( "m_vecWarpMax", Vector3.One );
+					warp.UseCount = op.Flag( "m_bUseCount" );
+					warp.Start = op.Number( "m_flWarpStartTime" ) + (warp.UseCount ? 0 : delay);
+					warp.Duration = op.Number( "m_flWarpTime" );
+					if ( op.Flag( "m_bInvertWarp" ) ) (warp.Minimum, warp.Maximum) = (warp.Maximum, warp.Minimum);
 					break;
 				case "C_INIT_PositionOffset":
 					var offset = go.AddComponent<ParticleOffset>();
@@ -81,6 +158,11 @@ sealed partial class ParticleConverter
 					noise.Offset = op.Number( "m_flOffset" );
 					noise.Strength = CollectionCurve( op.Input( "m_flOpStrength" ) );
 					break;
+				case "C_INIT_VelocityFromNormal":
+					var normal = go.AddComponent<ParticleLocalVelocity>();
+					normal.NormalSpeed = Range( op.Number( "m_fSpeedMin" ), op.Number( "m_fSpeedMax" ) );
+					normal.FixedNormal = FixedNormal( i );
+					break;
 				case "C_INIT_VelocityRandom":
 					effect.StartVelocity = Range( op.Number( "m_fSpeedMin" ), op.Number( "m_fSpeedMax" ) );
 					goto case "C_INIT_CreateWithinSphereTransform";
@@ -88,11 +170,37 @@ sealed partial class ParticleConverter
 				case "C_INIT_CreateWithinSphereTransform":
 					var min = op.Vector( "m_LocalCoordinateSystemSpeedMin" );
 					var max = op.Vector( "m_LocalCoordinateSystemSpeedMax" );
-					if ( min != Vector3.Zero || max != Vector3.Zero )
-						go.AddComponent<ParticleLocalVelocity>().Velocity = Range( min, max );
+					var radial = WarpRadialSpeed( op );
+					if ( min == Vector3.Zero && max == Vector3.Zero && !radial ) break;
+					var velocity = go.AddComponent<ParticleLocalVelocity>();
+					velocity.Velocity = Range( min, max );
+					if ( radial )
+					{
+						velocity.Origin = Point( op.Input( "m_TransformInput" ).Index( "m_nControlPoint", op.Index( "m_nControlPointNumber" ) ) );
+						velocity.RadialSpeed = Range( op.Number( "m_fSpeedMin" ), op.Number( "m_fSpeedMax" ) );
+					}
 					break;
 			}
 		}
+	}
+
+	// Sprite yaw and roll are independent of the particle normal. A snapshot or
+	// ground trace supplies a per-particle direction instead of the constant one.
+	Vector3? FixedNormal( int end )
+	{
+		var normal = data.Vector( "m_ConstantNormal", Vector3.Up );
+		for ( int i = 0; i < end; ++i )
+		{
+			var op = initializers[i];
+			if ( op.Index( "m_nAttributeToWrite" ) == 21 || op.Index( "m_nOutputField" ) == 21
+				|| op.Index( "m_nFieldOutput" ) == 21 || op.Index( "m_nAttributeToCopy" ) == 21 || op.Flag( "m_bSetNormal" ) ) return null;
+			if ( op.Text( "_class" ) != "C_INIT_NormalOffset" ) continue;
+			var offset = op.Vector( "m_OffsetMin" );
+			if ( op.Flag( "m_bLocalCoords" ) || offset != op.Vector( "m_OffsetMax" ) ) return null;
+			normal += offset;
+			if ( op.Flag( "m_bNormalize" ) ) normal = normal.Normal;
+		}
+		return normal;
 	}
 
 	void ConfigureMotion( GameObject go, ParticleEffect effect )
@@ -186,6 +294,9 @@ sealed partial class ParticleConverter
 		{
 			switch ( op.Text( "_class" ) )
 			{
+				case "C_OP_PerParticleForce" when op.Input( "m_vForce" ).Text( "m_nType" ) == "PVEC_TYPE_FLOAT_COMPONENTS":
+					ConfigureSpawnForce( go, op );
+					break;
 				case "C_OP_PerParticleForce" when op.Input( "m_vForce" ).Text( "m_nType" ) == "PVEC_TYPE_LITERAL":
 					var spaceIndex = op.Index( "m_nCP", -1 );
 					if ( spaceIndex > 0 ) break;

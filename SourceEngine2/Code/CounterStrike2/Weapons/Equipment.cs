@@ -9,6 +9,7 @@ public sealed class Equipment : Weapon, PlayerController.IEvents
 {
 	[Property] public string Kind { get; set; }
 	[Property] public float Healing { get; set; }
+	[Property] public float InjectionRecovery { get; set; }
 	[Property] public float ThrowSpeed { get; set; }
 	[Property] public GameObject Projectile { get; set; }
 	[Property] public float UseTime { get; set; }
@@ -16,6 +17,8 @@ public sealed class Equipment : Weapon, PlayerController.IEvents
 	[Property] public float OverhandTime { get; set; }
 	[Property] public float UnderhandTime { get; set; }
 
+	[Property] public string HeldLoop { get; set; }
+	[Property] public float HeldLoopStart { get; set; }
 	[Property] public string HeldEffect { get; set; }
 	[Property] public string HeldAttachment { get; set; }
 	[Property] public float HeldDelay { get; set; }
@@ -28,7 +31,17 @@ public sealed class Equipment : Weapon, PlayerController.IEvents
 	TimeUntil? ready;
 	float strength;
 	bool released;
-	TimeUntil? useAt;
+	[Sync( SyncFlags.FromHost )] TimeUntil? UseAt { get; set; }
+
+	internal float? PinTime
+	{
+		get
+		{
+			if ( !Grenade ) return null;
+			if ( IsProxy ) return UseAt?.Passed;
+			return released ? null : ready?.Passed;
+		}
+	}
 
 	bool CanPlant => Kind != "c4" || BombSite.CanPlant( Owner, out _ );
 
@@ -55,9 +68,10 @@ public sealed class Equipment : Weapon, PlayerController.IEvents
 
 	public override void DrawCrosshair( Painter painter, Vector2 center )
 	{
-		base.DrawCrosshair( painter, center );
-		if ( Grenade && !released && ready is { } time && UseTime - (float)time >= 2 )
-			Crosshair.DrawGuides( painter, center, Scene.Camera.ScreenRect.Size );
+		if ( !ShowCrosshair ) return;
+		var alpha = Grenade && !released && ready is { } time ? Crosshair.GuideAlpha( Kind, time.Passed ) : 0;
+		if ( alpha <= 0 || Crosshair.KeepCrosshair ) base.DrawCrosshair( painter, center );
+		if ( alpha > 0 ) Crosshair.DrawGuides( painter, Scene.Camera, center, alpha );
 	}
 
 	void SetStrength( float power )
@@ -68,11 +82,26 @@ public sealed class Equipment : Weapon, PlayerController.IEvents
 		view.Renderer.Animation.Parameters.TrySet( "attack_throw_strength", power );
 	}
 
+	protected override void CreateWorldModel()
+	{
+		base.CreateWorldModel();
+		if ( !IsProxy || PinTime is not { } elapsed ) return;
+
+		Ignite( elapsed );
+		if ( HeldLoop is not null && elapsed >= HeldLoopStart )
+			WorldModel?.GetComponent<WeaponModel>()?.PlayLoop( HeldLoop );
+	}
+
+	void Ignite( float elapsed )
+	{
+		if ( !Application.IsHeadless && !string.IsNullOrEmpty( HeldEffect ) ) igniteAt = HeldDelay - elapsed;
+	}
+
 	[Rpc.Broadcast( NetFlags.OwnerOnly )]
 	void PlayUse( Gesture action )
 	{
 		PendingGesture = action;
-		if ( action == Gesture.PullPin && !Application.IsHeadless && !string.IsNullOrEmpty( HeldEffect ) ) igniteAt = HeldDelay;
+		if ( action == Gesture.PullPin ) Ignite( 0 );
 		if ( action == Gesture.Cancel ) Extinguish();
 		View?.Play( action switch
 		{
@@ -94,12 +123,14 @@ public sealed class Equipment : Weapon, PlayerController.IEvents
 			return;
 		}
 		flame?.Destroy();
-		flame = Spawn( prefab, global::Transform.Zero, attachment, 0 );
+		flame = Spawn( prefab, global::Transform.Zero, attachment, 0, view: renderer.RenderOptions.Overlay ? renderer : null );
 	}
 
 	void Extinguish()
 	{
 		igniteAt = null;
+		View?.StopLoop();
+		WorldModel?.GetComponent<WeaponModel>()?.StopLoop();
 		flame?.Destroy();
 		flame = null;
 	}
@@ -131,18 +162,18 @@ public sealed class Equipment : Weapon, PlayerController.IEvents
 		}
 		if ( time > 0 ) return;
 		ready = null;
-		SetNextFire( DeployTime + FollowThrough( strength ) );
+		SetNextFire( Recovery( strength ) + (Grenade ? DeployTime : 0) );
 		Use( strength );
 	}
 
 	[Rpc.Host( NetFlags.OwnerOnly )]
 	void BeginUse()
 	{
-		if ( IsActive && CanPlant && HasPrimaryAmmo() ) useAt = UseTime;
+		if ( IsActive && CanPlant && HasPrimaryAmmo() ) UseAt = UseTime;
 	}
 
 	[Rpc.Host( NetFlags.OwnerOnly )]
-	void StopUse() => useAt = null;
+	void StopUse() => UseAt = null;
 
 	void Cancel()
 	{
@@ -157,12 +188,14 @@ public sealed class Equipment : Weapon, PlayerController.IEvents
 	protected override void OnHolstered()
 	{
 		Extinguish();
-		if ( Networking.IsHost ) useAt = null;
+		if ( Networking.IsHost ) UseAt = null;
 		Cancel();
 		base.OnHolstered();
 	}
 
-	float FollowThrough( float power ) => Math.Max( 0, (power < 0.5f ? UnderhandTime : OverhandTime) - ReleaseTime );
+	float Recovery( float power ) => Grenade
+		? Math.Max( 0, (power < 0.5f ? UnderhandTime : OverhandTime) - ReleaseTime )
+		: InjectionRecovery;
 
 	[Rpc.Broadcast( NetFlags.HostOnly )]
 	void ShowGrenade( bool show )
@@ -172,17 +205,18 @@ public sealed class Equipment : Weapon, PlayerController.IEvents
 		{
 			view.Renderer.Enabled = show;
 			if ( show ) view.OnDeploy();
-			else view.StopLoop();
 		}
-		if ( WorldModel?.GetComponent<WeaponModel>() is { } world ) world.Renderer.Enabled = show;
+		// The throw can have sound cues after release. Keep the graph running.
+		var held = WorldModel?.GetComponent<WeaponModel>()?.Renderer.SceneObject;
+		if ( held.IsValid() ) held.RenderingEnabled = show;
 		if ( show ) PendingGesture = Gesture.Draw;
 	}
 
 	[Rpc.Host( NetFlags.OwnerOnly )]
 	async void Use( float power )
 	{
-		if ( useAt is not { } timer || timer > Time.Delta ) return;
-		useAt = null;
+		if ( UseAt is not { } timer || timer > Time.Delta ) return;
+		UseAt = null;
 		BombSite site = null;
 		if ( Kind == "c4" && !BombSite.CanPlant( Owner, out site ) ) return;
 		if ( !Inventory.IsValid() || Inventory.ActiveItem != this || !Owner.IsValid() || !HasPrimaryAmmo() || !float.IsFinite( power ) ) return;
@@ -229,16 +263,23 @@ public sealed class Equipment : Weapon, PlayerController.IEvents
 			obj.Enabled = true;
 			obj.NetworkSpawn();
 		}
-		if ( Grenade )
+		if ( !Grenade && HasPrimaryAmmo() ) return;
+
+		// Keep the rig alive through the injection sound or throw follow-through.
+		var recovery = Recovery( power );
+		if ( recovery > 0 )
 		{
-			// Only the grenade leaves the hand at release. Keep the arms through the end of the throw.
 			var inventory = Inventory;
-			if ( !HasPrimaryAmmo() ) CanBeDropped = false;
-			ShowGrenade( false );
-			await GameTask.DelaySeconds( FollowThrough( power ) );
+			var blockDrop = CanBeDropped && !HasPrimaryAmmo();
+			if ( blockDrop ) CanBeDropped = false;
+			if ( Grenade ) ShowGrenade( false );
+			await GameTask.DelaySeconds( recovery );
 			if ( !IsValid || !inventory.IsValid() || Inventory != inventory ) return;
-			if ( IsActive && HasPrimaryAmmo() ) ShowGrenade( true );
+
+			// A duplicate pickup can replenish the stack during the animation.
+			if ( blockDrop && HasPrimaryAmmo() ) CanBeDropped = true;
 		}
 		if ( !HasPrimaryAmmo() ) Inventory.Remove( this );
+		else if ( Grenade && IsActive ) ShowGrenade( true );
 	}
 }

@@ -66,6 +66,7 @@ float g_flSmokeNoiseStrength;
 float g_flInteriorDarkening;
 float g_flAmbientStrength;
 float g_flVolumeNormalBlend;
+float g_flNoiseNormalStrength;
 float g_flNoiseNormalStrengthDirect;
 float g_flDirectStrength;
 float g_flDensity;
@@ -77,20 +78,22 @@ int g_nShadowInterpolateRaySteps;
 int g_bExtraSample;
 
 // Keep the coarse field authoritative for walls, bullet paths and blast cavities.
-float Density( float3 pos )
+float Density( float3 pos, out float voxel )
 {
-	float base = g_tDensity.SampleLevel( g_sTrilinearClamp, pos, 0 ).r;
+	voxel = g_tDensity.SampleLevel( g_sTrilinearClamp, pos, 0 ).r;
+	float base = voxel;
 	// During dissipation, thin edges clear first while denser pockets linger.
 	float fade = 1 - g_vSmokeTime.z;
 	base -= 0.6 * fade * fade * fade;
 	if ( base <= 0 ) return 0;
 
-	// The broad billows roll across the rising fine detail. Drift rates are
-	// fitted to CS2 playback in noise texture coordinates per second.
+	// Fit the broad billow size to CS2 playback. Scale its drift with the
+	// sampling frequency so the world-space velocity stays the same.
 	float time = g_vSmokeTime.x * g_flNoiseSpeed;
-	float3 flow = float3( 0.015, 0.03, -0.005 ) * time;
-	float3 rise = float3( -0.005, -0.0025, -0.0225 ) * time;
-	float low = g_tSmokeNoiseTex.SampleLevel( g_sTrilinearWrap, pos * g_flNoiseScaleLow * 0.5 + flow, 0 ).r;
+	float3 flow = float3( -0.0125, 0.015, -0.005 ) * time;
+	float3 rise = float3( 0.01, -0.035, -0.03 ) * time;
+	float3 billows = (pos * g_flNoiseScaleLow * 0.5 + flow) * 0.75;
+	float low = g_tSmokeNoiseTex.SampleLevel( g_sTrilinearWrap, billows, 0 ).r;
 	float high = g_tSmokeNoiseTex.SampleLevel( g_sTrilinearWrap, pos * g_flNoiseScaleHigh * 0.5 + rise + low * g_flBoilStrength, 0 ).r;
 	float noise = sqrt( low ) * g_flNoiseStrengthLow + sqrt( high ) * g_flNoiseStrengthHigh;
 	noise = pow( clamp( noise * 4, g_flNoiseMin, g_flNoiseMax ), g_flNoisePower ) + g_flNoiseOffset;
@@ -113,6 +116,12 @@ float Density( float3 pos )
 	return saturate( base + erosion * min( 1 - base, 0.65 * sqrt( base ) ) ) * 1.4;
 }
 
+float Density( float3 pos )
+{
+	float voxel;
+	return Density( pos, voxel );
+}
+
 // Distance to the front of the volume along the view or shadow ray.
 float Chord( float3 exitPoint, float3 ray )
 {
@@ -120,13 +129,14 @@ float Chord( float3 exitPoint, float3 ray )
 	return min( span.x, min( span.y, span.z ) );
 }
 
-// The light field varies more slowly than opacity. Interpolate it across ray steps.
-float2 Lighting( float3 pos, float3 sun, float radius, float extinction )
+// The light paths vary more slowly than opacity along the view ray.
+float2 Occlusion( float3 pos, float3 sun, float radius )
 {
 	float above = Density( pos + float3( 0, 0, radius ) );
-	float shadow = Density( pos + sun * radius ) + Density( pos + sun * radius * 2 )
-		+ Density( pos + sun * radius * 4 );
-	return exp( -extinction * float2( above * 4, shadow * 8 ) );
+	// Sample the midpoint of each interval. Double the step for the far sample.
+	float shadow = Density( pos + sun * radius ) + Density( pos + sun * radius * 3 )
+		+ 2 * Density( pos + sun * radius * 6 );
+	return float2( above, shadow );
 }
 
 struct SmokeOutput
@@ -180,34 +190,35 @@ struct SmokeOutput
 	float radius = g_flAOEffectDistance / g_vCloud.w;
 	float transmittance = 1;
 	float ambient = 0, direct = 0, distance = 0;
-	float extinction = g_flAOEffectDistance * g_flAOEffectStrength * g_vSmokeTime.z;
+	// Occlusion controls the sky contribution. Sunlight crosses the same smoke as the view ray.
+	float2 extinction = g_flAOEffectDistance * g_vSmokeTime.z * float2( 4 * g_flAOEffectStrength, 2 * g_flDensity );
 	int stride = max( 1, g_nShadowInterpolateRaySteps );
-	int remaining = -1;
-	float2 lighting = 0, slope = 0;
+	int stepIndex = 0, nextStep = -1;
+	float2 previous = 0, next = 0;
 
-	[loop] for ( float t = start; t < end && transmittance > 0.001; t += stepSize, pos += delta )
+	[loop] for ( float t = start; t < end && transmittance > 0.001; t += stepSize, pos += delta, stepIndex++ )
 	{
 		float density = Density( pos );
-		if ( density <= 0 )
+		if ( density <= 0 ) continue;
+
+		// Keep the lighting samples aligned across gaps in the density field.
+		if ( stepIndex >= nextStep )
 		{
-			remaining = -1;
-			continue;
+			int offset = stepIndex % stride;
+			previous = next;
+			if ( stepIndex - offset != nextStep ) previous = Occlusion( pos - offset * delta, sun, radius );
+			nextStep = stepIndex - offset + stride;
+			next = Occlusion( pos + (stride - offset) * delta, sun, radius );
 		}
 
-		if ( remaining <= 0 )
-		{
-			if ( remaining < 0 ) lighting = Lighting( pos, sun, radius, extinction );
-			float2 next = Lighting( pos + delta * stride, sun, radius, extinction );
-			slope = (next - lighting) / stride;
-			remaining = stride;
-		}
-
+		// Interpolate optical depth before attenuation so a clear sample cannot
+		// leak sunlight through the dense side of a billow.
+		float2 depth = lerp( next, previous, float( nextStep - stepIndex ) / stride );
+		float2 lighting = exp( -extinction * depth );
 		float alpha = 1 - exp( -density * g_vSmokeTime.z * g_flDensity * min( stepSize, end - t ) );
 		float weight = transmittance * alpha;
 		ambient += weight * lighting.x * (1 - g_flInteriorDarkening * density);
-		direct += weight * lighting.y * (g_flDirectStrength * lighting.x + density);
-		lighting += slope;
-		remaining--;
+		direct += weight * lighting.y;
 		distance += weight * (t + 0.5 * stepSize);
 		transmittance *= 1 - alpha;
 	}
@@ -226,18 +237,22 @@ struct SmokeOutput
 		indirect = (cube[0] + cube[1] + cube[2] + cube[3] + cube[4] + cube[5]) / 6;
 		// Use the density gradient at the scattering point to weight the probe faces.
 		float3 uv = (point - g_vCloud.xyz) / g_vCloud.w + 0.5;
-		float3 gradient = 0;
+		float3 gradient = 0, detail = 0;
 		[unroll] for ( int axis = 0; axis < 3; axis++ )
 		{
 			float3 offset = 0;
 			offset[axis] = radius;
-			gradient[axis] = g_tDensity.SampleLevel( g_sTrilinearClamp, uv - offset, 0 ).r
-				- g_tDensity.SampleLevel( g_sTrilinearClamp, uv + offset, 0 ).r;
+			float a, b;
+			detail[axis] = Density( uv - offset, a ) - Density( uv + offset, b );
+			gradient[axis] = a - b;
 		}
 		float magnitude = length( gradient );
 		if ( magnitude > 0.001 )
 		{
 			float3 normal = gradient / magnitude;
+			// Perturb the voxel normal along its tangent plane so noise can't flip it.
+			float3 slope = detail - normal * dot( detail, normal );
+			normal = normalize( normal + slope * (g_flNoiseNormalStrength / max( magnitude, length( detail ) )) );
 			indirect = lerp( indirect, SampleIrradiance( cube, normal ), g_flVolumeNormalBlend );
 			direct *= lerp( 1.0, saturate( dot( normal, sun ) ), g_flNoiseNormalStrengthDirect );
 		}
@@ -248,12 +263,15 @@ struct SmokeOutput
 	float3 color = g_flAmbientStrength * ambient * indirect;
 	if ( g_DirectionalLightEnabled )
 	{
-		// Test incoming light at the volume boundary. Lighting() already
+		// Test incoming light at the volume boundary. Occlusion() already
 		// integrates extinction from there, including the cloud's own shadow.
 		float3 entry = point + sun * Chord( point, -sun );
 		float visibility = DirectionalLightShadow::GetVisibility( entry, sun, i.vPositionSs );
-		float rim = g_flRimLightStrength * saturate( dot( sun, ray ) );
-		color += g_DirectionalLightColor.rgb * visibility * baked * direct * (g_flDirectStrength + rim);
+		// Looking towards the sun, the visible side is in shadow and only the rim is lit.
+		float alignment = dot( sun, ray );
+		float backscatter = g_flDirectStrength * (0.5 - 0.5 * alignment);
+		float rim = g_flRimLightStrength * saturate( alignment );
+		color += g_DirectionalLightColor.rgb * visibility * baked * direct * (backscatter + rim);
 	}
 	result.color = float4( g_vSmokeColor * lerp( 1.0, tint, 0.7 ) * color / opacity, opacity );
 #endif

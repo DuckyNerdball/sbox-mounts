@@ -157,7 +157,6 @@ sealed partial class WeaponGraph( WeaponLibrary library, WeaponData data, bool s
 		foreach ( var (action, path) in clips )
 		{
 			if ( action == "idle" || !triggers.TryGetValue( action, out var trigger ) || LoadClip( path ) is not { IsError: false } clip ) continue;
-			if ( action == "reload" && shells?.Add( machine, rest, states, trigger, speed, clip, quiet: Optional( "reload_silent" ), weight: quietWeight ) == true ) continue;
 			if ( action == "lookat01" )
 			{
 				states.Add( new( InspectPose( action, path, clip ), trigger, rest, "Inspect" ) );
@@ -171,8 +170,17 @@ sealed partial class WeaponGraph( WeaponLibrary library, WeaponData data, bool s
 			{
 				var name = action is "reload2" or "reload2_empty" ? "reload2_silent" : "reload_silent";
 				var quiet = Optional( name );
-				pose = quiet is null ? builder.SpeedScale( pose, speed )
-					: MagazineReload( builder, pose, clip, quiet, silent, speed, clips.Blends );
+				if ( quiet is null ) pose = builder.SpeedScale( pose, speed );
+				else
+				{
+					var slow = builder.Clip( quiet, new() { Looping = false, SampleRootMotion = false } );
+					pose = ReloadPose( builder, pose, slow, silent, clips.Blends );
+					if ( !secondary && !data.ReloadByShell )
+						pose = WithReloadEvents( builder, pose, silent, clips.Blends, clip, quiet );
+					pose = builder.SpeedScale( pose, handling );
+				}
+				if ( action == "reload" && shells?.Add( machine, rest, states, trigger, speed, clip,
+					opening: pose, quiet: quiet, weight: quietWeight ) == true ) continue;
 			}
 			// The revolver cocks over the first frame of its primary attack until released or fired.
 			var charging = action == "prepare_shoot";
@@ -338,7 +346,15 @@ sealed partial class WeaponGraph( WeaponLibrary library, WeaponData data, bool s
 			if ( rest is null ) continue;
 			var blend = blends?.Between( name, name == "Charge" ? "ReadyToThrow" : "Idle" ) ?? new WeaponBlends.Blend( 0.1f, GraphBuilder.Easing.Linear );
 			var lead = blends?.Lead( name ) ?? (knife ? 0 : blend.Duration);
-			machine.AddTransition( state, rest, machine.Completed( state, lead ), new GraphBuilder.TransitionSettings { Duration = blend.Duration, BlendEasing = blend.Easing } );
+			// Matching seconds into a longer reload clip moves its percentage backwards.
+			// Completed treats that as a loop, but reload clips never loop.
+			var finished = name == "Reload" && lead == 0 ? machine.TimeCondition( state, new()
+			{
+				Type = Machine.TimeComparisonType.PercentageThroughState,
+				Comparison = Machine.TimeComparison.GreaterThanEqual,
+				Value = 1
+			} ) : machine.Completed( state, lead );
+			machine.AddTransition( state, rest, finished, new GraphBuilder.TransitionSettings { Duration = blend.Duration, BlendEasing = blend.Easing } );
 		}
 	}
 

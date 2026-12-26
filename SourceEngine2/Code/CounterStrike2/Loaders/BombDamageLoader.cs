@@ -30,6 +30,7 @@ sealed class BombDamage : GameResource
 	readonly Dictionary<Vector3, int> samples;
 	readonly byte[] values;
 	readonly int stride;
+	internal float Span { get; }
 
 	internal BombDamage( byte[] bounds, byte[] positions, byte[] values )
 	{
@@ -42,8 +43,14 @@ sealed class BombDamage : GameResource
 		// Each site has a separate array of phase and direction samples in the same position order.
 		stride = positions.Length / 6;
 		samples = new( stride );
+		var extent = new BBox( sites[0].Bounds.Center );
 		for ( int i = 0; i < positions.Length; i += 6 )
-			samples[new Vector3( BitConverter.ToInt16( positions, i ), BitConverter.ToInt16( positions, i + 2 ), BitConverter.ToInt16( positions, i + 4 ) )] = i / 6;
+		{
+			var point = new Vector3( BitConverter.ToInt16( positions, i ), BitConverter.ToInt16( positions, i + 2 ), BitConverter.ToInt16( positions, i + 4 ) );
+			samples[point] = i / 6;
+			extent = extent.AddPoint( point );
+		}
+		Span = extent.Size.Length;
 	}
 
 	internal int FindSite( Vector3 center ) => Array.FindIndex( sites, site => site.Bounds.Contains( center ) );

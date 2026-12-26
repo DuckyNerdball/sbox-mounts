@@ -36,6 +36,7 @@ sealed partial class ParticleConverter
 		{
 			if ( op.Text( "_class" ) != "C_INIT_InitFromCPSnapshot" || op.Index( "m_nControlPointNumber" ) != data.Index( "m_nSnapshotControlPoint" ) ) continue;
 			cloud ??= go.AddComponent<ParticlePointCloud>();
+			cloud.ControlPoint = op.Index( "m_nControlPointNumber" );
 			cloud.Shuffle |= op.Flag( "m_bRandom" );
 			cloud.Reverse |= op.Flag( "m_bReverse" );
 			var source = op.Index( "m_nAttributeToRead" );
@@ -62,6 +63,9 @@ sealed partial class ParticleConverter
 				case 21: cloud.Normals = snapshot.Vectors( "normal" ); break;
 			}
 		}
+		if ( cloud is not null )
+			cloud.Stationary = initializers.Any( op => op.Text( "_class" ) == "C_INIT_VelocityFromNormal" )
+				&& !operators.Any( op => op.Text( "_class" ) == "C_OP_BasicMovement" );
 		if ( cloud?.Lifetimes is { } lifetimes ) ScaleLifetimes( lifetimes );
 		return snapshot.Count;
 	}

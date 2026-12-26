@@ -13,7 +13,7 @@ sealed class SmokeGrid( Scene scene, Vector3 origin )
 	internal const float Size = 20, Diameter = Side * Size, Interval = 7f / 64;
 	internal const int Stop = 174;
 	const float Full = 50;
-	const int SourceCount = 44;
+	const int SourceCount = 44, WallSourceCount = 43;
 	const int Middle = 16 + 16 * Side + 16 * Layer;
 
 	enum State : byte { Unknown, Solid, New, Active }
@@ -138,12 +138,13 @@ sealed class SmokeGrid( Scene scene, Vector3 origin )
 		var floor = obstacles.Ray( origin, origin + Vector3.Down * (3 * Size) ).Run();
 		int drop = floor.StartedSolid ? 0 : floor.Hit ? (int)(floor.Distance / Size) : 3;
 		int middle = Middle - drop * Layer;
+		int expected = SourceCount;
 		if ( drop == 3 )
 			SeedAir( middle - offset, offset );
 		else
-			SeedGround( middle, offset );
+			expected = SeedGround( middle, offset );
 
-		if ( sources.Count != SourceCount )
+		if ( sources.Count != expected )
 		{
 			sources.Clear();
 			SeedObstructed( drop );
@@ -154,7 +155,7 @@ sealed class SmokeGrid( Scene scene, Vector3 origin )
 	}
 
 	// Open ground journals have two broad layers around a raised core.
-	void SeedGround( int middle, byte offset )
+	int SeedGround( int middle, byte offset )
 	{
 		int center = middle - offset;
 		// When the preferred cell straddles a wall, start on the free side of the burst.
@@ -180,9 +181,17 @@ sealed class SmokeGrid( Scene scene, Vector3 origin )
 			if ( x != 0 && (y != 0 || x != side) ) TrySeed( i + 2 * Layer );
 		}
 
+		// Against a flush +X wall, CS2 journals have three columns and a
+		// staggered inner row. Other wall orientations have different layouts.
+		if ( positiveX && bounds.Right == 0 && bounds.Left == -2 && !Clear( center + 1, center + 1 ) )
+		{
+			SeedPositiveXWall( center );
+			return WallSourceCount;
+		}
+
 		// A straight wall clips the footprint to a rectangle. Gaps inside it
 		// need the obstruction search instead of stacking more smoke above them.
-		if ( count < floor.Length && count != (bounds.Width + 1) * (bounds.Height + 1) ) return;
+		if ( count < floor.Length && count != (bounds.Width + 1) * (bounds.Height + 1) ) return SourceCount;
 
 		TrySeed( center - 3 * Side + 2 * Layer );
 		TrySeed( center + 3 * Side + 2 * Layer );
@@ -197,6 +206,32 @@ sealed class SmokeGrid( Scene scene, Vector3 origin )
 
 		if ( sources.Count < SourceCount )
 			FillWallGaps( center, bounds, floor[..count] );
+
+		return SourceCount;
+	}
+
+	void SeedPositiveXWall( int center )
+	{
+		int inner = center - 2;
+		for ( int y = -Side; y <= Side; y += 2 * Side )
+		{
+			TrySeed( center + 3 * y + 2 * Layer );
+			TrySeed( center + y + 3 * Layer );
+			TrySeed( inner + y );
+			TrySeed( inner + y + 2 * Layer );
+			TrySeed( inner + 3 * y + Layer );
+			TrySeed( inner + 3 * y + 4 * Layer );
+			TrySeed( center - 4 + 4 * y + 4 * Layer );
+		}
+
+		TrySeed( center - 4 + 4 * Layer );
+		TrySeed( center + Side + 4 * Layer );
+		TrySeed( center - 1 + Side + 3 * Layer );
+		TrySeed( center + 2 * Side + 3 * Layer );
+
+		// A clipped row can extend along the wall instead.
+		if ( sources.Count < WallSourceCount ) TrySeed( center - 5 * Side + 2 * Layer );
+		if ( sources.Count < WallSourceCount ) TrySeed( center + 5 * Side + 4 * Layer );
 	}
 
 	void FillWallGaps( int center, Rect bounds, ReadOnlySpan<int> floor )

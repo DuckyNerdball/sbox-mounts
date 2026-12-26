@@ -8,42 +8,53 @@ namespace SourceEngine2.CounterStrike2;
 
 sealed partial class WeaponGraph
 {
-	// Changing speed always follows the input. Only switch takes when the weapon's
-	// reload machine has that route. Both clips share normalized magazine progress.
-	GraphBuilder.Node MagazineReload( GraphBuilder builder, GraphBuilder.Node pose, Clip normal, Clip quiet,
-		GraphBuilder.Node silent, GraphBuilder.Node speed, WeaponBlends blends )
+	// CS2 enters the longer quiet clip at the same elapsed time. Releasing Reload
+	// speeds up that clip unless the weapon has a transition back to the normal take.
+	internal static GraphBuilder.Node ReloadPose( GraphBuilder builder, GraphBuilder.Node pose, GraphBuilder.Node quietPose,
+		GraphBuilder.Node silent, WeaponBlends blends )
 	{
+		var rate = builder.Switch( silent, 1f, 1 / Firearm.SilentSpeed );
 		var reload = builder.StateMachine();
 		var standard = reload.AddState( pose );
-		var careful = reload.AddState( Slow() );
+		var careful = reload.AddState( builder.SpeedScale( quietPose, rate ) );
 		reload.SetEntryCondition( careful, silent );
-		reload.AddTransition( standard, careful, silent, Match( blends.QuietReload ) );
-		var reversible = blends.ResumeReload( out var resume );
-		if ( reversible ) reload.AddTransition( careful, standard, builder.Not( silent ), Match( resume ) );
-		if ( secondary ) return builder.SpeedScale( reload, speed );
+		reload.AddTransition( standard, careful, silent, Match( blends.QuietReload, true ) );
+		if ( blends.ResumeReload( out var resume ) ) reload.AddTransition( careful, standard, builder.Not( silent ), Match( resume ) );
+		return reload;
+	}
 
-		// The primary rig also owns the handling timeline. Its cuts must never cross
-		// a pair of matching cues. The pose can start blending immediately.
+	// Both views use the viewmodel's handling timeline, even when the world pose
+	// stays on the quiet take. Only the rig that owns the callbacks needs this layer.
+	internal static GraphBuilder.Node WithReloadEvents( GraphBuilder builder, GraphBuilder.Node reload, GraphBuilder.Node silent,
+		WeaponBlends blends, Clip normal, Clip quiet )
+	{
+		var reversible = blends.ResumeReload( out _ );
+		var rate = builder.Switch( silent, 1f, 1 / Firearm.SilentSpeed );
 		var events = builder.StateMachine();
-		var loudEvents = events.AddState( builder.Clip( normal, new() { Looping = false, SampleRootMotion = false } ) );
-		var softEvents = events.AddState( Slow() );
+		// The source is evaluated before its transitions. Don't consume a normal
+		// cue on the frame the quiet take takes over.
+		var loud = builder.Clip( normal, new() { Looping = false, SampleRootMotion = false } );
+		var loudEvents = events.AddState( builder.SpeedScale( loud, builder.Switch( silent, 0f, 1f ) ) );
+		var soft = builder.Clip( quiet, new() { Looping = false, SampleRootMotion = false } );
+		var softEvents = events.AddState( builder.SpeedScale( soft, rate ) );
 		events.SetEntryCondition( softEvents, silent );
 		Change( loudEvents, softEvents, normal, quiet, silent );
 		if ( reversible ) Change( softEvents, loudEvents, quiet, normal, builder.Not( silent ) );
-		var result = builder.Layers( events ).AddLayer( reload, new() { Synchronized = true, IgnoreEvents = true } );
-		return builder.SpeedScale( result, speed );
-
-		GraphBuilder.Node Slow() => builder.DurationScale( builder.Clip( quiet, new() { Looping = false, SampleRootMotion = false } ), normal.Duration );
+		return builder.Layers( events ).AddLayer( reload, new() { IgnoreEvents = true } );
 
 		void Change( Machine.State from, Machine.State to, Clip source, Clip target, GraphBuilder.Node request )
 		{
-			var ready = new List<GraphBuilder.Node> { request };
+			// A cut on the drop frame discards the outgoing event.
+			var dropping = builder.IdEventCondition( ["WPN_DROP_MAG"], settings: new() { SourceState = from } );
+			var change = builder.And( request, builder.Not( dropping ) );
+			var ready = new List<GraphBuilder.Node> { change };
 			var pending = Cues( target ).ToList();
 			foreach ( var (name, a) in Cues( source ) )
 			{
 				var index = pending.FindIndex( cue => cue.Name == name );
 				if ( index < 0 ) continue;
 				var b = pending[index].Time;
+				if ( to == softEvents ) b *= target.Duration / source.Duration;
 				pending.RemoveAt( index );
 				if ( a == b ) continue;
 
@@ -51,8 +62,24 @@ sealed partial class WeaponGraph
 				var after = Math.Max( a, b );
 				ready.Add( builder.Or( At( Machine.TimeComparison.LessThan, before ), At( Machine.TimeComparison.GreaterThan, after ) ) );
 			}
-			ready.Add( builder.Not( builder.IdEventCondition( ["WPN_DROP_MAG"], settings: new() { SourceState = from } ) ) );
-			events.AddTransition( from, to, builder.And( ready.ToArray() ), Match( default ) );
+			// A paused state reports zero duration. Read elapsed time from the
+			// clip's single sync interval before entering the longer take.
+			var cut = to == softEvents ? new GraphBuilder.TransitionSettings
+			{
+				Duration = 0,
+				OffsetTimeInSeconds = true,
+				TimeOffsetOverride = builder.Multiply( builder.CurrentSyncEvent( from ), source.Duration )
+			} : Match( default );
+			events.AddTransition( from, to, builder.And( ready.ToArray() ), cut );
+
+			// If the normal take already played a cue, switching to its later copy
+			// would repeat it. Keep this timeline at the requested speed instead.
+			if ( to == softEvents )
+			{
+				var clip = builder.Clip( normal, new() { Looping = false, SampleRootMotion = false } );
+				var slowed = events.AddState( builder.SpeedScale( clip, builder.Switch( silent, Firearm.SilentSpeed, 1f ) ) );
+				events.AddTransition( from, slowed, change, Match( default ) );
+			}
 
 			GraphBuilder.Node At( Machine.TimeComparison comparison, float value ) => events.TimeCondition( from, new()
 			{
@@ -68,15 +95,16 @@ sealed partial class WeaponGraph
 				else if ( WeaponModel.IsMagazineDrop( cue.Data ) ) yield return (null, cue.StartTime / clip.Duration);
 			}
 		}
-
-		static GraphBuilder.TransitionSettings Match( WeaponBlends.Blend blend ) => new()
-		{
-			TimeMode = GraphBuilder.TransitionTimeMode.MatchSourceTime,
-			SyncMatch = GraphBuilder.TransitionSyncMatch.EventPercentage | GraphBuilder.TransitionSyncMatch.EventIndex,
-			Duration = blend.Duration,
-			BlendEasing = blend.Easing
-		};
 	}
+
+	static GraphBuilder.TransitionSettings Match( WeaponBlends.Blend blend, bool seconds = false ) => new()
+	{
+		TimeMode = GraphBuilder.TransitionTimeMode.MatchSourceTime,
+		MatchTimeInSeconds = seconds,
+		SyncMatch = seconds ? GraphBuilder.TransitionSyncMatch.None : GraphBuilder.TransitionSyncMatch.EventPercentage | GraphBuilder.TransitionSyncMatch.EventIndex,
+		Duration = blend.Duration,
+		BlendEasing = blend.Easing
+	};
 
 	// The player, weapon and viewmodel all repeat the insertion interval of their own clip.
 	internal sealed class ShellReload( GraphBuilder builder, Clip source )
@@ -96,7 +124,7 @@ sealed partial class WeaponGraph
 		internal bool Add( Machine machine, Machine.State rest,
 			List<ActionState> states,
 			GraphBuilder.Node trigger, GraphBuilder.Node speed, Clip clip, Clip crouch = null, GraphBuilder.Node duck = null,
-			Clip quiet = null, GraphBuilder.Node weight = null )
+			GraphBuilder.Node opening = null, Clip quiet = null, GraphBuilder.Node weight = null )
 		{
 			if ( loop.Duration <= 0 || outro.StartTime <= 0 ) return false;
 
@@ -111,10 +139,10 @@ sealed partial class WeaponGraph
 				return machine.AddState( builder.SpeedScale( pose, speed ) );
 			}
 
-			intro = State();
+			intro = opening is null ? State() : machine.AddState( opening );
 			repeat = State();
 			finish = State();
-			start = remaining is null ? intro : State();
+			start = remaining is null && opening is null ? intro : State();
 			states.Add( new( intro, trigger, null, "Reload" ) );
 			states.Add( new( repeat, null, null, "Reload" ) );
 			states.Add( new( finish, null, rest, "Reload" ) );
@@ -128,12 +156,13 @@ sealed partial class WeaponGraph
 
 			// Some viewmodels have separate hand and shell poses for the last few rounds.
 			var last = Marker( source, "WPN_RELOAD_1SHELL" );
-			if ( start != intro )
+			if ( remaining is not null )
 			{
 				var end = At( intro, loop.StartTime );
 				LastShells( intro, end );
 				machine.AddTransition( intro, repeat, end, Jump( loop.StartTime ) );
 			}
+			else if ( start != intro ) Route( intro, repeat );
 			Route( start, repeat );
 			Route( repeat, start );
 

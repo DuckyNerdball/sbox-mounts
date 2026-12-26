@@ -1,17 +1,26 @@
 using Sandbox;
 using Sandbox.Mounting;
+using SourceEngine2.Formats;
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using KV = System.Collections.Generic.Dictionary<string, object>;
 
 namespace SourceEngine2.Base;
 
 sealed class ParticleLoader( Content content, string file, bool impact = false, string config = null ) : ResourceLoader
 {
+	public Dictionary<int, Vector3> ControlPoints { get; init; }
 	PrefabFile prefab;
 
 	protected override ResourceLoader ResolveChild( string name, out ResourceType type )
 	{
+		if ( name.StartsWith( "gradient_" ) && name.EndsWith( ".vtex" ) && name.Length > 14
+			&& int.TryParse( name.AsSpan( 9, name.Length - 14 ), out int index ) && index >= 0 )
+		{
+			type = ResourceType.Texture;
+			return new GradientLoader( content, file, index );
+		}
 		type = ResourceType.PrefabFile;
 		if ( impact || config is not null ) return null;
 		if ( name == "impact.prefab" ) return new ParticleLoader( content, file, true );
@@ -54,9 +63,9 @@ sealed class ParticleLoader( Content content, string file, bool impact = false, 
 			root.LocalTransform = global::Transform.Zero;
 		}
 
-		var converter = new ParticleConverter( data, content, parent, root );
-		if ( parent is null && config is not null ) converter.ConfigureInputs( config );
-		converter.Configure( delay );
+		var converter = new ParticleConverter( data, content, parent, root, name, delay );
+		if ( parent is null ) converter.ConfigureInputs( config, ControlPoints );
+		converter.Configure();
 
 		Dictionary<int, ParticleChoice> choices = null;
 		foreach ( var op in data.Entries( "m_PreEmissionOperators" ) )
@@ -86,6 +95,32 @@ sealed class ParticleLoader( Content content, string file, bool impact = false, 
 		}
 		ancestors.Remove( name );
 		return root;
+	}
+
+	// The lookup belongs to the effect, since several effects can recolor the same sheet.
+	sealed class GradientLoader( Content content, string file, int index ) : ResourceLoader
+	{
+		protected override object Load()
+		{
+			if ( content.Read( file ) is not { } bytes ) return null;
+			var data = CompiledResource.Read( bytes ).ReadData();
+			if ( data.Items( "m_Renderers" ).ElementAtOrDefault( index ) is not KV renderer ) return null;
+			var lookups = ParticleConverter.SheetLookups( renderer ).Take( 2 ).ToArray();
+			if ( lookups.Length == 0 ) return null;
+
+			// Each lookup reads the colour produced by the preceding layer.
+			var ramp = new Color32[256 * lookups.Length];
+			for ( int row = 0; row < lookups.Length; row++ )
+			{
+				var gradient = new Gradient();
+				foreach ( var stop in lookups[row].Input( "m_Gradient" ).Entries( "m_Stops" ) )
+					gradient.AddColor( stop.Number( "m_flPosition" ), stop.Tint( "m_Color", Color.Black ) );
+				if ( gradient.Colors.Count < 2 ) return null;
+				for ( int i = 0; i < 256; i++ )
+					ramp[row * 256 + i] = gradient.Evaluate( i / 255f );
+			}
+			return Texture.Create( 256, lookups.Length ).WithName( Path ).WithData<Color32>( ramp ).Finish();
+		}
 	}
 
 	protected override void Shutdown()

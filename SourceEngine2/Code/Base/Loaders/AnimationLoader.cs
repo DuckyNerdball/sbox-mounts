@@ -8,7 +8,7 @@ using KV = System.Collections.Generic.Dictionary<string, object>;
 
 namespace SourceEngine2.Base;
 
-sealed class AnimationLoader( Content content, string file ) : ResourceLoader
+sealed class AnimationLoader( Content content, string file, int eventTrack = -1 ) : ResourceLoader
 {
 	Clip[] secondary;
 
@@ -16,10 +16,13 @@ sealed class AnimationLoader( Content content, string file ) : ResourceLoader
 	protected override ResourceLoader ResolveChild( string name, out ResourceType type )
 	{
 		type = ResourceType.AnimationClip;
-		const string prefix = "secondary_", suffix = ".anim";
-		if ( Type != ResourceType.AnimationClip || !name.StartsWith( prefix ) || !name.EndsWith( suffix ) ) return null;
-		if ( !int.TryParse( name.AsSpan()[prefix.Length..^suffix.Length], out var index ) || index < 0 ) return null;
-		return secondary is not null && index >= secondary.Length ? null : new SecondaryClip( index );
+		const string prefix = "secondary_", suffix = ".anim", withEvents = "_with_events.anim";
+		if ( eventTrack >= 0 || Type != ResourceType.AnimationClip || !name.StartsWith( prefix ) || !name.EndsWith( suffix ) ) return null;
+		var events = name.EndsWith( withEvents );
+		var length = events ? withEvents.Length : suffix.Length;
+		if ( name.Length <= prefix.Length + length || !int.TryParse( name.AsSpan()[prefix.Length..^length], out var index ) || index < 0 ) return null;
+		if ( secondary is not null && index >= secondary.Length ) return null;
+		return events ? new AnimationLoader( content, file, index ) : new SecondaryClip( index );
 	}
 
 	sealed class SecondaryClip( int index ) : ResourceLoader
@@ -36,6 +39,15 @@ sealed class AnimationLoader( Content content, string file ) : ResourceLoader
 	{
 		if ( content.Read( file ) is not { } bytes ) return null;
 		var data = CompiledResource.Read( bytes ).ReadData();
+		if ( eventTrack >= 0 )
+		{
+			// A standalone track can own the primary's events, including native
+			// graph conditions and the flags for firing during transitions.
+			var tracks = data.Items( "m_secondaryAnimations" );
+			if ( eventTrack >= tracks.Length || tracks[eventTrack] is not KV track || !track.ContainsKey( "m_nNumFrames" ) ) return null;
+			track["m_events"] = data.Items( "m_events" );
+			return LoadClip( Path, track );
+		}
 		return Type == ResourceType.AnimationSkeleton ? LoadSkeleton( data ) : LoadClip( Path, data );
 	}
 

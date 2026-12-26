@@ -8,7 +8,7 @@ using KV = System.Collections.Generic.Dictionary<string, object>;
 
 namespace SourceEngine2.Base;
 
-sealed partial class ParticleConverter( KV data, Content content, ParticleConverter parent, GameObject root )
+sealed partial class ParticleConverter( KV data, Content content, ParticleConverter parent, GameObject root, string file, float delay )
 {
 	readonly KV[] initializers = data.Entries( "m_Initializers" ).ToArray();
 	readonly KV[] operators = data.Entries( "m_Operators" ).ToArray();
@@ -16,8 +16,9 @@ sealed partial class ParticleConverter( KV data, Content content, ParticleConver
 
 	static KV[] VisibleRenderers( KV data )
 	{
-		// Bloom runs on the finished frame. Avoid drawing the extra bloom pass into the main view.
-		var all = data.Entries( "m_Renderers" ).ToArray();
+		// Keep dedicated bloom passes separate from the main view.
+		// Water-only layers contribute to the water pass, never to the main view.
+		var all = data.Entries( "m_Renderers" ).Where( r => !r.Flag( "m_bOnlyRenderInEffectsWaterPass" ) ).ToArray();
 		if ( !all.Any( r => r.Flag( "m_bOnlyRenderInEffectsBloomPass" ) ) ) return all;
 		var visible = all.Where( r => !r.Flag( "m_bOnlyRenderInEffectsBloomPass" ) ).ToArray();
 		return visible.Length == 0 ? all : visible;
@@ -26,19 +27,24 @@ sealed partial class ParticleConverter( KV data, Content content, ParticleConver
 	public GameObject Root { get; } = root;
 	ParticleEffect Effect { get; set; }
 
-	public void Configure( float delay )
+	public void Configure()
 	{
 		// A container can supply transforms to its children without simulating any particles.
 		if ( renderers.Length == 0 && data.Index( "m_nInitialParticles" ) == 0 && !data.Entries( "m_Emitters" ).Any() ) return;
+
+		if ( renderers.Length == 0 && !data.Entries( "m_Children" ).Any()
+			&& data.Entries( "m_Renderers" ).Any( r => r.Flag( "m_bOnlyRenderInEffectsWaterPass" ) ) ) return;
 
 		var go = Root;
 		var effect = Effect = go.AddComponent<ParticleEffect>();
 		effect.MaxParticles = Math.Max( 1, data.Index( "m_nMaxParticles", 1000 ) );
 		foreach ( var op in data.Entries( "m_PreEmissionOperators" ) )
 		{
-			if ( op.Text( "_class" ) != "C_OP_StopAfterCPDuration" || !op.Flag( "m_bDestroyImmediately" ) || op.Number( "m_flDuration" ) <= 0 ) continue;
+			if ( op.Text( "_class" ) != "C_OP_StopAfterCPDuration" || !op.Flag( "m_bDestroyImmediately" ) ) continue;
+			var duration = ControlValue( op.Input( "m_flDuration" ) ) ?? op.Number( "m_flDuration" );
+			if ( duration <= 0 ) continue;
 			var stop = go.AddComponent<TemporaryEffect>();
-			stop.DestroyAfterSeconds = delay + op.Number( "m_flDuration" );
+			stop.DestroyAfterSeconds = delay + duration;
 			stop.WaitForChildEffects = false;
 		}
 		ConfigureAppearance( effect );
@@ -74,8 +80,10 @@ sealed partial class ParticleConverter( KV data, Content content, ParticleConver
 			effect.CollisionRadius = constraint.Number( "m_flRadiusScale", 1 );
 		}
 
-		foreach ( var renderer in renderers )
+		foreach ( var renderer in data.Entries( "m_Renderers" ) )
 		{
+			if ( renderer.Flag( "m_bOnlyRenderInEffectsWaterPass" ) ) continue;
+			if ( renderer.Flag( "m_bOnlyRenderInEffectsBloomPass" ) && (AddBloom( effect, renderer ) || !renderers.Contains( renderer )) ) continue;
 			switch ( renderer.Text( "_class" ) )
 			{
 				case "C_OP_RenderSprites":
@@ -111,18 +119,19 @@ sealed partial class ParticleConverter( KV data, Content content, ParticleConver
 					path.Opacity = CollectionCurve( opacity );
 					line.SplineInterpolation = Math.Clamp( renderer.Index( "m_nMinTesselation", 1 ), 1, 32 );
 					var config = line.Texturing;
-					var texture = TextureName( renderer );
+					var layers = renderer.Entries( "m_vecTexturesInput" ).Where( layer => layer.Flag( "m_bEnabled", true ) ).ToArray();
+					var texture = renderer.Text( "m_hTexture" ) ?? layers.FirstOrDefault().Text( "m_hTexture" );
 					if ( content.FindDependency( texture, ResourceType.Texture ) is { } rope )
 						config.Texture = Texture.Load( rope, false );
 					if ( content.FindDependency( renderer.Text( "m_hMaterial" ), ResourceType.Material ) is { } cable )
 						config.Material = Material.Load( cable );
-					var controls = renderer.Entries( "m_vecTexturesInput" ).FirstOrDefault().Input( "m_TextureControls" );
+					var controls = layers.FirstOrDefault().Input( "m_TextureControls" );
 					if ( config.Texture is { SequenceCount: > 0 } && config.Material is null )
 					{
 						path.Sheet = config.Texture;
 						config.WorldSpace = false;
 						config.Scale = controls.Number( "m_flFinalTextureScaleV", 1 );
-						line.DepthFeather = renderer.Number( "m_flFeatheringMaxDist" );
+						ConfigureRibbon( path, layers, texture, config.Scale );
 					}
 					else if ( renderer.Number( "m_flTextureVWorldSize" ) is > 0 and var length )
 					{
@@ -138,11 +147,36 @@ sealed partial class ParticleConverter( KV data, Content content, ParticleConver
 					line.VectorPoints = [];
 					line.Opaque = renderer.Text( "_class" ) == "C_OP_RenderCables";
 					line.Additive = Additive( renderer );
+					line.DepthFeather = DepthFeather( renderer );
 					line.CastShadows = line.Opaque;
 					line.Lighting = line.Opaque;
 					break;
 			}
 		}
+	}
+
+	void ConfigureRibbon( ParticleLine path, KV[] layers, string texture, float scale )
+	{
+		var opacity = operators.LastOrDefault( op => op.Text( "_class" ) == "C_OP_SetFloat" && op.Index( "m_nOutputField" ) == 7
+			&& op.Input( "m_InputValue" ).Text( "m_nType" ) == "PF_TYPE_PARTICLE_NUMBER_NORMALIZED" );
+		var profile = opacity.Input( "m_InputValue" );
+		Gradient gradient = Color.White;
+		if ( profile.Text( "m_nMapType" ) == "PF_MAP_TYPE_CURVE" )
+		{
+			foreach ( var point in profile.Input( "m_Curve" ).Entries( "m_spline" ) )
+				gradient.AddAlpha( point.Number( "x" ), point.Number( "y" ) );
+			path.ReplaceAlpha = !ScalesValue( opacity );
+		}
+		path.Line.Color = gradient;
+
+		if ( layers.Length < 2 || scale == 0 ) return;
+		var detail = layers[1];
+		if ( detail.Text( "m_hTexture" ) != texture
+			|| detail.Text( "m_nTextureBlendMode" ) != "SPRITECARD_TEXTURE_BLEND_MOD2X"
+			|| detail.Text( "m_nTextureChannels" ) != "SPRITECARD_TEXTURE_CHANNEL_MIX_RGB_RGBMASK" ) return;
+
+		var repeat = detail.Input( "m_TextureControls" ).Number( "m_flFinalTextureScaleV", 1 );
+		path.Detail = new Vector2( repeat / scale, detail.Number( "m_flTextureBlend", 1 ) );
 	}
 
 	static string TextureName( KV renderer ) =>
@@ -160,8 +194,24 @@ sealed partial class ParticleConverter( KV data, Content content, ParticleConver
 		if ( path is null && !renderer.Flag( "m_bRefract" ) )
 			path = content.FindDependency( "materials/particle/particle_glow_01.vtex", ResourceType.Texture );
 		if ( path is null ) return;
-		var draw = go.AddComponent<ParticleSpriteRenderer>();
 		var layer = renderer.Entries( "m_vecTexturesInput" ).FirstOrDefault( layer => layer.Flag( "m_bEnabled", true ) );
+		var lit = initializers.Any( op => op.Text( "_class" ) == "C_INIT_ColorLitPerParticle" )
+			|| renderer.Number( "m_flDiffuseAmount" ) > 0 && renderer.Number( "m_flSelfIllumAmount" ) < 1;
+		if ( !lit && layer.Text( "m_nTextureChannels" ) == "SPRITECARD_TEXTURE_CHANNEL_MIX_RALPHA"
+			&& AddRedAlphaSprite( effect, renderer, path ) ) return;
+		if ( !lit && AddGradientSheet( effect, renderer, path ) ) return;
+		if ( renderer == renderers[0] && !lit && !Additive( renderer ) && AddMaskedSprite( effect, renderer, path ) ) return;
+
+		if ( layer.Text( "m_nTextureChannels" ) == "SPRITECARD_TEXTURE_CHANNEL_MIX_RGB_A_RGBALPHA"
+			&& Additive( renderer ) && EmissionTint( renderer ) is { } tint )
+		{
+			if ( renderer != renderers[0] && AddMaskedSprite( effect, renderer, path, tint ) ) return;
+			if ( renderer != renderers[0] ) effect = AddSpriteLayer( effect, renderer );
+			effect.Tint *= tint;
+			go = effect.GameObject;
+		}
+
+		var draw = go.AddComponent<ParticleSpriteRenderer>();
 		var luminance = layer.Text( "m_nTextureBlendMode" ) == "SPRITECARD_TEXTURE_BLEND_LUMINANCE";
 		draw.Sprite = GameResource.Load<Sprite>( path + (luminance ? "/luminance.sprite" : "/static.sprite") );
 		// RGB-alpha cards carry emission on black with an opaque alpha channel.
@@ -188,11 +238,16 @@ sealed partial class ParticleConverter( KV data, Content content, ParticleConver
 					effect.Lifetime = frames / fps;
 			}
 		}
-		draw.Lighting = initializers.Any( op => op.Text( "_class" ) == "C_INIT_ColorLitPerParticle" )
-			|| renderer.Number( "m_flDiffuseAmount" ) > 0 && renderer.Number( "m_flSelfIllumAmount" ) < 1;
+		draw.Lighting = lit;
 		draw.Shadows = renderer.Flag( "m_bParticleShadows" );
 		draw.Scale = ControlValue( renderer.Input( "m_flRadiusScale" ) ) ?? renderer.Number( "m_flRadiusScale", 1 );
-		draw.DepthFeather = renderer.Number( "m_flFeatheringMaxDist" );
+		draw.DepthFeather = DepthFeather( renderer );
+		if ( renderer.Text( "_class" ) == "C_OP_RenderSprites" || renderer.Flag( "m_bEnableFadingAndClamping" ) )
+		{
+			var start = renderer.Number( "m_flStartFadeSize", -1 );
+			var end = renderer.Number( "m_flEndFadeSize" );
+			if ( start >= 0 && end > start ) draw.ApparentSizeFade = new( start, end );
+		}
 		if ( data.Flag( "m_bShouldSort" ) ) draw.SortMode = ParticleSpriteRenderer.ParticleSortMode.ByDistance;
 		draw.Alignment = renderer.GetValueOrDefault( "m_nOrientationType" )?.ToString() switch
 		{

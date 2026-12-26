@@ -78,9 +78,17 @@ public sealed class ViewMotion : Component
 			var delta = (angles - previous).Normal;
 			sway = Follow( sway, delta, dt / 0.05f );
 			heading = Follow( heading, delta, dt / 0.18f );
-			// Ease the running pose over one CS2 tick, but keep the stride tied to distance travelled.
-			strideVelocity = Vector3.Lerp( strideVelocity, relative, 1 - MathF.Exp( -64 * dt ) );
-			phase = (phase + travel.Length * dt / 0.64) % 1;
+
+			// Ease over one tick. During a direction change the running pose
+			// turns before reaching full stride. Integrate that turn across the
+			// frame, normalized by the largest possible reversal at this speed.
+			const float response = 1f / 64;
+			var start = strideVelocity;
+			strideVelocity = Vector3.Lerp( start, relative, 1 - MathF.Exp( -dt / response ) );
+			var pace = travel.Length;
+			var turn = (strideVelocity - start).Dot( relative ) - (strideVelocity.Length - start.Length) * pace;
+			var distance = pace * dt - response * turn / (2 * (1 + pace));
+			phase = (phase + distance / 0.64) % 1;
 			air = air.Approach( airborne ? 1 : 0, dt * 3 );
 		}
 		UpdateLanding( dt, grounded, airborne ? movement.z : 0 );

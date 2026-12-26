@@ -16,18 +16,27 @@ public abstract class Weapon : BaseCombatWeapon, BaseCombatWeapon.IEvents
 		None, Draw, Draw2, Shoot, ShootLeft, ShootAlt, ShootLeftLast, ShootRightLast,
 		Reload, ReloadEmpty, Reload2, Reload2Empty, Cancel, Attach, Detach,
 		LightMiss1, LightMiss2, LightHit1, LightHit2, LightBackstab, LightBackstab2, HeavyMiss, HeavyMissAlt, HeavyHit, HeavyBackstab,
-		PullPin, Throw, Toss, Plant
+		PullPin, Throw, Toss, Plant, HoldGrenade
 	}
 
 	[Property, Feature( "WorldModel" )] public Sandbox.Animation.Graph HoldGraph { get; set; }
+	[Property, Feature( "WorldModel" )] public int[] DrawWeights { get; set; }
+	[Sync( SyncFlags.FromHost )] int DrawSeed { get; set; }
 	SkinnedModelRenderer holdBody;
 	private protected Gesture PendingGesture { get; set; }
+
+	// The first equip can precede the initial network snapshot. Both rigs already know
+	// the weapon ID, and subsequent draws get a new seed while holstered.
+	internal int DrawVariation => DrawWeights is [var first, var second]
+		? (int)((uint)(GameObject.Id.GetHashCode() ^ DrawSeed) % (first + second))
+		: 0;
 
 	void BaseCombatWeapon.IEvents.OnWeaponEvent( BaseCombatWeapon weapon, string name )
 	{
 		if ( weapon != this ) return;
 		bool spent = this is Firearm { FrontMagazineUsed: true };
-		if ( name == WeaponEvents.Deploy ) PendingGesture = spent ? Gesture.Draw2 : Gesture.Draw;
+		if ( name == WeaponEvents.Deploy )
+			PendingGesture = spent || (DrawWeights is [var first, _] && DrawVariation >= first) ? Gesture.Draw2 : Gesture.Draw;
 		if ( name == WeaponEvents.Reload )
 			PendingGesture = spent
 				? (Clip1 == 0 ? Gesture.Reload2Empty : Gesture.Reload2)
@@ -41,19 +50,39 @@ public abstract class Weapon : BaseCombatWeapon, BaseCombatWeapon.IEvents
 		if ( WorldModel?.GetComponent<WeaponModel>() is { } model ) model.Weapon = this;
 	}
 
+	protected override void OnUpdate()
+	{
+		base.OnUpdate();
+		// BaseCombatWeapon only drives body animations for players.
+		if ( Holder is Sandbox.Npcs.BaseNpc { Renderer: { IsValid: true } body } )
+			UpdateWeaponPose( body );
+	}
+
 	protected override void UpdateBodyAnimations( SkinnedModelRenderer body )
 	{
 		base.UpdateBodyAnimations( body );
+		UpdateWeaponPose( body );
+	}
+
+	void UpdateWeaponPose( SkinnedModelRenderer body )
+	{
 		if ( body != holdBody ) ReleaseHold();
 		if ( !IsActive ) return;
-		UpdateHeldAnimation( body );
+
+		// An inventory snapshot can equip the weapon before the body or its bones arrive.
+		if ( !WorldModel.IsValid() )
+			CreateWorldModel();
+		else if ( body != holdBody || WorldModel.Parent == GameObject )
+			WorldModel.SetParent( body.GetBoneObject( (StringToken)HoldBone ) ?? GameObject, false );
+
 		UpdateHoldPose( body );
+		UpdateHeldAnimation( body );
 		PendingGesture = Gesture.None;
 	}
 
 	void UpdateHoldPose( SkinnedModelRenderer body )
 	{
-		if ( HoldGraph is not { IsError: false } || body.Model?.ResourcePath != "models/citizen_human/human.vmdl" ) return;
+		if ( HoldGraph is not { IsError: false } || !body.Animation.IsValid || body.Model?.ResourcePath != "models/citizen_human/human.vmdl" ) return;
 		var slots = body.Animation.ExternalGraphs;
 		if ( !slots.Contains( "hold_pose" ) ) return;
 		var parameters = body.Animation.Parameters;
@@ -62,10 +91,21 @@ public abstract class Weapon : BaseCombatWeapon, BaseCombatWeapon.IEvents
 			slots.Connect( "hold_pose", HoldGraph );
 			parameters.TrySet( "hold_pose_pitch_weight", 1f );
 			holdBody = body;
+			// A new body can join mid-throw, after the original pull-pin broadcast.
+			if ( PendingGesture is Gesture.None or Gesture.Draw && this is Equipment { PinTime: not null } )
+				PendingGesture = Gesture.HoldGrenade;
 		}
 		if ( holdBody != body ) return;
 		parameters.TrySet( "holdtype", WeaponHolds.None );
+		ApplyGesture( parameters );
+	}
+
+	void ApplyGesture( Sandbox.Animation.GraphParameters parameters )
+	{
 		parameters.TrySet( "holdtype_pose", (float)PendingGesture );
+		// A transition with a time offset samples at that time. A normal clip advances on entry.
+		if ( PendingGesture == Gesture.HoldGrenade && this is Equipment { PinTime: { } elapsed } )
+			parameters.TrySet( "holdtype_attack", elapsed + Time.Delta );
 		if ( this is Firearm gun ) parameters.TrySet( "speed_reload", gun.ReloadSpeed );
 		if ( IncrementalReloading ) parameters.TrySet( "b_reloading", IsReloading );
 	}
@@ -75,9 +115,7 @@ public abstract class Weapon : BaseCombatWeapon, BaseCombatWeapon.IEvents
 		if ( WorldModel?.GetComponent<WeaponModel>()?.Renderer is { } held && held.Animation.IsValid )
 		{
 			var weapon = held.Animation.Parameters;
-			weapon.TrySet( "holdtype_pose", (float)PendingGesture );
-			if ( this is Firearm heldGun ) weapon.TrySet( "speed_reload", heldGun.ReloadSpeed );
-			if ( IncrementalReloading ) weapon.TrySet( "b_reloading", IsReloading );
+			ApplyGesture( weapon );
 			if ( body.Animation.IsValid && body.Animation.Parameters.TryGetFloat( "duck", out var duck ) ) weapon.TrySet( "duck", duck );
 		}
 	}
@@ -88,6 +126,7 @@ public abstract class Weapon : BaseCombatWeapon, BaseCombatWeapon.IEvents
 		{
 			holdBody.Animation.ExternalGraphs.Disconnect( "hold_pose" );
 			holdBody.Animation.Parameters.TrySet( "holdtype_pose", 0f );
+			if ( this is Equipment ) holdBody.Animation.Parameters.TrySet( "holdtype_attack", 0f );
 			if ( this is Firearm ) holdBody.Animation.Parameters.TrySet( "speed_reload", 1f );
 			if ( IncrementalReloading ) holdBody.Animation.Parameters.TrySet( "b_reloading", false );
 		}
@@ -98,6 +137,7 @@ public abstract class Weapon : BaseCombatWeapon, BaseCombatWeapon.IEvents
 	{
 		ReleaseHold();
 		base.OnHolstered();
+		if ( Networking.IsHost && DrawWeights is not null ) DrawSeed = Game.Random.Next();
 	}
 
 	protected override void OnDisabled()
@@ -106,14 +146,23 @@ public abstract class Weapon : BaseCombatWeapon, BaseCombatWeapon.IEvents
 		base.OnDisabled();
 	}
 
+	protected override void OnDestroy()
+	{
+		// Network removal can skip holstering. The held model lives under the player's hand.
+		DestroyWorldModel();
+		base.OnDestroy();
+	}
+
 	[Property] public ModelRenderer Pickup { get; set; }
 	[Property] public float DroppedScale { get; set; } = 1;
 	[Property] public float MaxSpeed { get; set; }
+	protected virtual bool IsReloadActionActive => IsReloading;
+
 	// Reload doubles as inspect when there is nothing to reload. Never take a fire or reload input.
 	protected override void Think()
 	{
 		if ( Input.Pressed( "reload" ) && !Input.Down( "attack1" ) && !Input.Down( "attack2" )
-			&& !IsReloading && (!UsesClips || Clip1 == ClipMaxSize) )
+			&& !IsReloadActionActive && (!UsesClips || Clip1 == ClipMaxSize) )
 			View?.Inspect( true );
 		if ( Input.Released( "reload" ) ) View?.Inspect( false );
 	}

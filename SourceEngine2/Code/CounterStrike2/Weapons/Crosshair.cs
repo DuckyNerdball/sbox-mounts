@@ -3,7 +3,7 @@ using System;
 
 namespace SourceEngine2.CounterStrike2;
 
-static class Crosshair
+static partial class Crosshair
 {
 	// Values follow CS2's cl_crosshairstyle, including the older split cross.
 	enum Style { Dynamic, DynamicCircle, Legacy, Circle, Static, ShotFeedback, Dot, DynamicQuad, Square, Quad }
@@ -20,6 +20,9 @@ static class Crosshair
 
 	[ConVar( "cs2_crosshair_t", ConVarFlags.Saved )]
 	static bool TStyle { get; set; }
+
+	[ConVar( "cs2_crosshair_dynamic_spread_limit", ConVarFlags.Saved, Min = 0, Max = 255 )]
+	static float SpreadLimit { get; set; } = 255;
 
 	[ConVar( "cs2_crosshair_dynamic_splitdist", ConVarFlags.Saved, Min = 0, Max = 127 )]
 	static float SplitDistance { get; set; } = 3;
@@ -56,8 +59,8 @@ static class Crosshair
 
 	public static void Draw( Painter painter, Vector2 center, float height, float spread = 0, float kick = 0 )
 	{
+		if ( height <= 0 ) return;
 		using var scope = painter.Scope();
-		painter.Stroke = Stroke.None;
 
 		// The default dimensions are authored at 1080p. Keep straight edges on pixel boundaries.
 		var style = (Style)Shape;
@@ -65,82 +68,127 @@ static class Crosshair
 		var width = MathF.Max( 1, MathF.Round( Thickness * scale ) );
 		var length = MathF.Round( Length * scale );
 		var gap = MathF.Round( Gap * scale );
-		var extra = style switch
-		{
-			Style.Dynamic or Style.DynamicCircle or Style.Legacy => spread,
-			Style.DynamicQuad => MathF.Max( 0, spread - gap ),
-			Style.ShotFeedback => kick,
-			_ => 0
-		};
-		var offset = gap + MathF.Round( extra );
-		var radius = MathF.Max( width, offset );
-		center = new Vector2( MathF.Floor( center.x - width / 2 ), MathF.Floor( center.y - width / 2 ) ) + Vector2.One * (width / 2);
+		var half = width / 2;
+		center = new Vector2( MathF.Floor( center.x - half ), MathF.Floor( center.y - half ) ) + Vector2.One * half;
 
+		painter.Stroke = Stroke.None;
+		var radius = MathF.Max( width, gap );
+		var fade = 0f;
+		if ( style is Style.Dynamic or Style.DynamicCircle or Style.DynamicQuad )
+		{
+			radius = MathF.Max( width, SpreadRadius( spread, scale ) );
+			fade = ((spread / scale - 5) / 216).Clamp( 0, 0.8f );
+		}
+
+		// Draw every outline before the fill so the ring never cuts through the cross.
 		for ( int pass = Outline == 0 ? 0 : 1; pass >= 0; pass-- )
 		{
 			var border = pass == 0 ? 0 : Outline == 2 ? 0.5f : 1;
 			var color = pass == 0 ? Tint : OutlineTint;
 			painter.Fill = color;
-			var half = width / 2 + border;
 			if ( Dot || style == Style.Dot )
-				painter.Rect( new Rect( center - Vector2.One * half, Vector2.One * (2 * half) ) );
+				painter.Rect( new Rect( center - Vector2.One * half, Vector2.One * width ).Grow( border ) );
 
 			switch ( style )
 			{
 				case Style.Dot:
 					break;
+				case Style.Dynamic:
+					painter.Fill = color.WithAlpha( color.a * (1 - fade) );
+					Cross( painter, center, radius, width, length, border );
+					break;
 				case Style.DynamicCircle:
 				case Style.Circle:
-					painter.Ring( center, MathF.Max( 0, radius - border ), radius + width + border );
+					painter.Fill = color.WithAlpha( color.a * (1 - fade) );
+					painter.Ring( center, radius + (width > 1 ? 1 : 0) - border, radius + width + border );
 					break;
 				case Style.Square:
+					Square( painter, center, radius, width, border );
+					break;
 				case Style.Quad:
-					var inner = style == Style.Quad ? width : 0;
-					Bars( painter, center, radius, width, inner, radius + width, border );
+					Quad( painter, center, radius, width, border, 90 * SplitRatio );
 					break;
 				case Style.DynamicQuad:
-					Bars( painter, center, radius, width, 0, length / 2, border );
-					Cross( painter, center, radius - width, width, length, border );
+					// The cross stays fixed. Only the spread indicator opens into arcs.
+					Cross( painter, center, gap, width, length, border );
+					painter.Fill = color.WithAlpha( color.a * (1 - fade) );
+					if ( radius < 16 * scale )
+						painter.Ring( center, radius - border, radius + MathF.Max( 1, width - 1 ) + border );
+					else
+						Quad( painter, center, radius, width, border, MathF.Max( 5, 45 - 60 * fade ) );
 					break;
-				case Style.Legacy when extra > SplitDistance * scale:
-					var innerLength = MathF.Round( length * (1 - SplitRatio) );
+				case Style.Legacy:
+					// The legacy split distance is specified at 480p.
+					var split = MathF.Round( SplitDistance * height / 480, MidpointRounding.AwayFromZero );
+					var offset = MathF.Round( spread );
+					if ( offset <= split )
+					{
+						Cross( painter, center, gap + offset, width, length, border );
+						break;
+					}
+
+					var outer = MathF.Floor( length * SplitRatio );
 					painter.Fill = color.WithAlpha( color.a * SplitInnerAlpha );
-					Cross( painter, center, gap + MathF.Round( SplitDistance * scale ), width, innerLength, border );
+					Cross( painter, center, gap + split, width, length - outer, border );
 					painter.Fill = color.WithAlpha( color.a * SplitOuterAlpha );
-					Cross( painter, center, offset + innerLength, width, length - innerLength, border );
+					Cross( painter, center, gap + offset + length - outer, width, outer, border );
 					break;
 				default:
-					Cross( painter, center, offset, width, length, border );
+					var feedback = style == Style.ShotFeedback ? MathF.Round( kick ) : 0;
+					Cross( painter, center, gap + feedback, width, length, border );
 					break;
 			}
 		}
+	}
+
+	static float SpreadRadius( float spread, float scale )
+	{
+		// The last quarter of the available radius softens the approach to the limit.
+		var limit = (64 + SpreadLimit) * scale;
+		var range = limit * 0.25f;
+		var excess = spread - (limit - range);
+		return excess > 0 ? MathF.Floor( limit - range * MathF.Exp( -excess / range ) ) : MathF.Round( spread );
 	}
 
 	static void Cross( Painter painter, Vector2 c, float gap, float width, float length, float border )
 	{
-		var half = width / 2;
 		if ( length <= 0 ) return;
+		using var scope = painter.Scope();
+		if ( border > 0 )
+		{
+			// Keep the outline out of the translucent bars as they fade.
+			painter.Stroke = new Stroke( painter.Fill, border ) { Alignment = Stroke.StrokeAlignment.Outside };
+			painter.Fill = Fill.None;
+		}
+
+		var half = width / 2;
 		var end = gap + length;
-		painter.Rect( new Rect( c.x - end, c.y - half, length, width ).Grow( border ) );
-		painter.Rect( new Rect( c.x + gap, c.y - half, length, width ).Grow( border ) );
-		painter.Rect( new Rect( c.x - half, c.y + gap, width, length ).Grow( border ) );
-		if ( !TStyle ) painter.Rect( new Rect( c.x - half, c.y - end, width, length ).Grow( border ) );
+		painter.Rect( new Rect( c.x - end, c.y - half, length, width ) );
+		painter.Rect( new Rect( c.x + gap, c.y - half, length, width ) );
+		painter.Rect( new Rect( c.x - half, c.y + gap, width, length ) );
+		if ( !TStyle ) painter.Rect( new Rect( c.x - half, c.y - end, width, length ) );
 	}
 
-	static void Bars( Painter painter, Vector2 c, float gap, float width, float inner, float outer, float border )
+	static void Square( Painter painter, Vector2 c, float gap, float width, float border )
 	{
-		var length = outer - inner;
-		if ( length <= 0 ) return;
-		foreach ( var sign in (ReadOnlySpan<float>)[-1, 1] )
+		var edge = gap + width;
+		foreach ( var offset in (ReadOnlySpan<float>)[-edge, gap] )
 		{
-			var edge = sign < 0 ? -gap - width : gap;
-			foreach ( var side in (ReadOnlySpan<float>)[-1, 1] )
-			{
-				var offset = side < 0 ? -outer : inner;
-				painter.Rect( new Rect( c.x + edge, c.y + offset, width, length ).Grow( border ) );
-				if ( !TStyle || sign > 0 ) painter.Rect( new Rect( c.x + offset, c.y + edge, length, width ).Grow( border ) );
-			}
+			painter.Rect( new Rect( c.x + offset, c.y - edge, width, 2 * edge ).Grow( border ) );
+			painter.Rect( new Rect( c.x - gap, c.y + offset, 2 * gap, width ).Grow( border ) );
 		}
+	}
+
+	static void Quad( Painter painter, Vector2 c, float radius, float width, float border, float sweep )
+	{
+		if ( sweep >= 90 )
+		{
+			painter.Ring( c, radius - border, radius + width + border );
+			return;
+		}
+
+		for ( int angle = 45; angle < 360; angle += 90 )
+			painter.Ring( c, radius - border, radius + width + border, angle - sweep / 2, sweep );
 	}
 
 	public static void DrawScope( Painter painter, Vector2 size, Texture arc, Texture line, float gap, float blur )
@@ -200,17 +248,6 @@ static class Crosshair
 		painter.Rect( new Rect( -width * 0.5f, start, width, length ) );
 	}
 
-	public static void DrawGuides( Painter painter, Vector2 center, Vector2 size )
-	{
-		using var scope = painter.Scope();
-		painter.Stroke = Stroke.None;
-		painter.Fill = Tint.WithAlpha( Tint.a * 0.6f );
-		var gap = MathF.Round( size.y / 36 );
-		var x = MathF.Floor( center.x );
-		var y = MathF.Floor( center.y );
-		painter.Rect( new Rect( 0, y, x - gap, 1 ) );
-		painter.Rect( new Rect( x + gap, y, size.x - x - gap, 1 ) );
-		painter.Rect( new Rect( x, 0, 1, y - gap ) );
-		painter.Rect( new Rect( x, y + gap, 1, size.y - y - gap ) );
-	}
+	internal static float FocalLength( CameraComponent camera ) =>
+		camera.ScreenRect.Height * 0.5f * ViewMotion.ProjectionAspect( camera ) / MathF.Tan( camera.FieldOfView.DegreeToRadian() * 0.5f );
 }

@@ -4,6 +4,7 @@ namespace SourceEngine2.CounterStrike2;
 
 public sealed class Knife : Weapon
 {
+	const float SlashRange = 48;
 	TimeSince lastSlash = 1;
 	TimeUntil reverseUntil;
 
@@ -12,7 +13,8 @@ public sealed class Knife : Weapon
 
 	internal void Configure( WeaponLibrary library, WeaponData data )
 	{
-		var slots = data.ViewClips( library ).Swings;
+		Npc = Npc with { MaxRange = SlashRange };
+		var slots = data.ViewClips( library ).WorldSlots;
 		float ReverseWindow( string name )
 		{
 			if ( !slots.TryGetValue( name, out var path ) || library.WorldTrack( path + ".vnmclip", false ) is not { } clip ) return 0;
@@ -23,13 +25,17 @@ public sealed class Knife : Weapon
 		ReverseOnMiss = ReverseWindow( "LightMissA" );
 	}
 
+	// NPCs aim from the muzzle. A knife has no muzzle, so the default origin is the holder's feet.
+	public override Transform GetMuzzleTransform() => Holder is Sandbox.Npcs.BaseNpc npc
+		? new( npc.EyePosition, npc.WorldRotation ) : base.GetMuzzleTransform();
+
 	public override void PrimaryAttack() => Swing( false );
 	public override void SecondaryAttack() => Swing( true );
 
 	void Swing( bool stab )
 	{
 		var aim = AimRay;
-		var trace = BulletTrace( aim, stab ? 32 : 48, 0 );
+		var trace = BulletTrace( aim, stab ? 32 : SlashRange, 0 );
 		var hit = trace.Run();
 		if ( !hit.Hit ) hit = trace.Size( new BBox( new Vector3( -16, -16, -18 ), new Vector3( 16, 16, 18 ) ) ).Run();
 

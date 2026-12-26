@@ -7,6 +7,7 @@ namespace SourceEngine2.CounterStrike2;
 public sealed class BombSite : Component
 {
 	[Property] public string DamagePath { get; set; }
+	[Property] public bool IsSiteB { get; set; }
 
 	internal static bool CanPlant( PlayerController player, out BombSite site )
 	{
@@ -29,30 +30,11 @@ public sealed class BombSite : Component
 		return !restricted;
 	}
 
-	internal bool Blast( DamageInfo info, Vector3 origin, float radius )
+	internal bool TryGetDamage( out BombDamage data, out int index )
 	{
-		if ( GameResource.Load<BombDamage>( DamagePath ) is not { IsError: false } data ) return false;
-		var map = GameObject.Parent.WorldTransform;
-		var index = data.FindSite( LocalTransform.PointToWorld( GetComponent<ModelCollider>().Model.PhysicsBounds.Center ) );
-		if ( index < 0 ) return false;
-
-		info.Origin = origin;
-		foreach ( var victim in Scene.GetAll<IDamageable>().ToArray() )
-		{
-			if ( victim is not Component target || !target.IsValid() ) continue;
-			info.Position = target.WorldPosition;
-			var damage = data.Sample( index, map.PointToLocal( info.Position ) );
-			if ( damage is null )
-			{
-				// The bake only covers walkable surfaces. For airborne targets use the floor below.
-				var floor = Scene.Trace.Ray( info.Position, info.Position + Vector3.Down * radius ).IgnoreDynamic()
-					.IgnoreGameObjectHierarchy( target.GameObject ).WithoutTags( "trigger" ).Run();
-				if ( floor.Hit ) damage = data.Sample( index, map.PointToLocal( floor.EndPosition ) );
-			}
-			if ( damage is not > 0 ) continue;
-			info.Damage = damage.Value;
-			Projectile.ApplyDamage( victim, info );
-		}
-		return true;
+		data = GameResource.Load<BombDamage>( DamagePath );
+		var center = LocalTransform.PointToWorld( GetComponent<ModelCollider>().Model.PhysicsBounds.Center );
+		index = data is { IsError: false } ? data.FindSite( center ) : -1;
+		return index >= 0;
 	}
 }

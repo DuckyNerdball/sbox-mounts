@@ -11,6 +11,8 @@ public sealed partial class Firearm
 		public float InsertEmpty { get; set; }
 		public float Insert2 { get; set; }
 		public float Insert2Empty { get; set; }
+		public float SilentInsert { get; set; }
+		public float SilentInsert2 { get; set; }
 
 		internal readonly float InsertionTime( bool empty, bool second )
 		{
@@ -27,23 +29,29 @@ public sealed partial class Firearm
 	int roundsBeforeReload;
 	bool cancellingReload;
 
-	[Sync( SyncFlags.FromHost ), Change( nameof( OnSilentChanged ) )]
 	public bool SilentReload { get; private set; }
 	internal const float SilentSpeed = 0.5f;
 	internal float ReloadSpeed => SilentReload ? SilentSpeed : 1;
+
+	[ConVar( "cs2_weapon_stealth_reload_toggle", ConVarFlags.Saved,
+		Help = "Keep reloading quietly after releasing Reload. Tap Reload again to resume normal speed." )]
+	static bool ToggleSilentReload { get; set; }
 
 	TimeSince? reloadHeld;
 	TimeUntil nextInsert, reloadEnd;
 	bool requestedSilent, retiming;
 
+	// A full magazine still has a reload outro. Don't start an inspection over it.
+	protected override bool IsReloadActionActive => IsReloading || reloadEnd > 0;
+
 	void CheckReloadInput()
 	{
-		// Send the rate change behind Reload on the same reliable channel, even when
-		// the host's initial IsReloading snapshot hasn't reached the owner yet.
-		if ( !Input.Down( "reload" ) ) reloadHeld = null;
-		else if ( !reloadHeld.HasValue && (IsReloading || reloadEnd > 0 || CanReload()) ) reloadHeld = 0;
+		// Only the press that started the reload can make it quiet.
+		bool pressed = Input.Pressed( "reload" );
+		if ( pressed ) reloadHeld = !IsReloadActionActive && CanReload() ? 0 : null;
+		else if ( !Input.Down( "reload" ) ) reloadHeld = null;
 
-		bool silent = reloadHeld is { } held && held >= 0.2f;
+		bool silent = reloadHeld is { } held ? held > 0.25f : ToggleSilentReload && requestedSilent && !pressed;
 		if ( requestedSilent == silent ) return;
 		requestedSilent = silent;
 		SetSilentReload( silent );
@@ -52,12 +60,21 @@ public sealed partial class Firearm
 	[Rpc.Host( NetFlags.OwnerOnly )]
 	void SetSilentReload( bool silent )
 	{
-		if ( silent == SilentReload || !IsActive || (!IsReloading && reloadEnd <= 0) ) return;
-		SilentReload = silent;
+		if ( silent == SilentReload || !IsActive || !IsReloading ) return;
+		ApplySilentReload( silent );
 	}
 
-	void OnSilentChanged( bool previous, bool silent )
+	// Each change retimes the remaining action. A snapshot can skip a short quiet interval.
+	[Rpc.Broadcast( NetFlags.HostOnly | NetFlags.Reliable )]
+	void ApplySilentReload( bool silent )
 	{
+		if ( silent == SilentReload ) return;
+		SilentReload = silent;
+		if ( !silent && !IsReloading )
+		{
+			requestedSilent = false;
+			reloadHeld = null;
+		}
 		var scale = silent ? 1 / SilentSpeed : SilentSpeed;
 		if ( reloadEnd > 0 )
 		{
@@ -82,7 +99,13 @@ public sealed partial class Firearm
 		try
 		{
 			base.CancelReload();
-			nextInsert = (float)nextInsert * scale;
+			// Enter the quiet clip at the current elapsed time. Going back to full
+			// speed instead scales the time still left on that clip.
+			var quietInsert = FrontMagazineUsed ? Magazine.SilentInsert2 : Magazine.SilentInsert;
+			if ( silent && (IncrementalReloading || quietInsert > 0) )
+				nextInsert += IncrementalReloading ? first / SilentSpeed - first : quietInsert - interval;
+			else
+				nextInsert = (float)nextInsert * scale;
 			if ( IncrementalReloading ) ReloadStartTime = nextInsert;
 			else ReloadTime = nextInsert;
 			base.Reload();
@@ -157,7 +180,7 @@ public sealed partial class Firearm
 		if ( Networking.IsHost && IncrementalReloading && SilentReload )
 		{
 			ReloadTime *= SilentSpeed;
-			if ( reloadEnd <= 0 ) SilentReload = false;
+			if ( reloadEnd <= 0 ) ApplySilentReload( false );
 		}
 		cancellingReload = false;
 		base.OnReloadFinished();

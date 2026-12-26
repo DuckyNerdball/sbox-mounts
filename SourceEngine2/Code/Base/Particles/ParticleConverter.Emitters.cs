@@ -10,10 +10,12 @@ sealed partial class ParticleConverter
 {
 	void AddEmitters( GameObject go, float delay, int snapshotCount )
 	{
+		var shape = initializers.FirstOrDefault( op => op.Text( "_class" ) is
+			"C_INIT_RingWave" or "C_INIT_CreateWithinSphere" or "C_INIT_CreateWithinSphereTransform" or "C_INIT_CreateWithinBox" );
 		var initial = data.Index( "m_nInitialParticles" );
 		if ( initial > 0 )
 		{
-			var burst = AddEmitter( go );
+			var burst = AddEmitter( go, shape );
 			burst.Delay = delay;
 			burst.Burst = initial;
 		}
@@ -38,9 +40,9 @@ sealed partial class ParticleConverter
 				continue;
 			}
 
-			var emitter = AddEmitter( go );
-			emitter.Delay = delay + op.Number( "m_flStartTime" );
-			var duration = op.Number( "m_flEmissionDuration" );
+			var emitter = AddEmitter( go, shape );
+			emitter.Delay = delay + (ControlValue( op.Input( "m_flStartTime" ) ) ?? op.Number( "m_flStartTime" ));
+			var duration = ControlValue( op.Input( "m_flEmissionDuration" ) ) ?? op.Number( "m_flEmissionDuration" );
 			emitter.Duration = duration > 0 ? duration : float.MaxValue;
 			switch ( op.Text( "_class" ) )
 			{
@@ -50,15 +52,36 @@ sealed partial class ParticleConverter
 					emitter.Duration = 0;
 					break;
 				case "C_OP_ContinuousEmitter":
-					emitter.Rate = op.Value( "m_flEmitRate", 100, op.Number( "m_flEmissionScale", 1 ) );
+					var inputRate = op.Input( "m_flEmitRate" );
+					var scale = op.Number( "m_flEmissionScale", 1 );
+					var curve = CollectionCurve( inputRate, scale );
+					var perParent = op.Number( "m_flScalePerParentParticle" );
+					var source = perParent > 0 ? parent?.Effect : null;
+					if ( curve.HasValue || source is not null )
+					{
+						var rate = go.AddComponent<ParticleEmissionRate>();
+						rate.Emitter = emitter;
+						rate.Rate = curve;
+						rate.ParentEffect = source;
+						rate.ParentScale = perParent;
+						if ( !curve.HasValue ) rate.BaseRate = op.Value( "m_flEmitRate", 100, scale );
+						rate.Radius = CollectionCurve( shape.Input( "m_fRadiusMax" ) );
+						rate.FadeIn = new( op.Number( "m_flOpStartFadeInTime" ), op.Number( "m_flOpEndFadeInTime" ) );
+						rate.FadeOut = new( op.Number( "m_flOpStartFadeOutTime" ), op.Number( "m_flOpEndFadeOutTime" ) );
+					}
+					else emitter.Rate = op.Value( "m_flEmitRate", 100, scale );
 					break;
 				case "C_OP_MaintainEmitter":
 					var fill = go.AddComponent<ParticlePopulation>();
 					fill.Emitter = emitter;
-					fill.Count = op.Value( "m_nParticlesToMaintain", 1 );
+					fill.Count = op.Value( "m_nParticlesToMaintain", 1, op.Number( "m_flScale", 1 ) );
+					if ( go.GetComponent<ParticlePointCloud>( true ) is { } cloud && cloud.ControlPoint == op.Index( "m_nSnapshotControlPoint", -1 ) )
+						fill.Snapshot = cloud;
+					fill.EmissionRate = op.Number( "m_flEmissionRate" );
+					fill.FadeOut = new( op.Number( "m_flOpStartFadeOutTime" ), op.Number( "m_flOpEndFadeOutTime" ) );
 					break;
 				case "C_OP_NoiseEmitter":
-					var noise = go.AddComponent<ParticleEmissionNoise>();
+					var noise = go.AddComponent<ParticleEmissionRate>();
 					noise.Emitter = emitter;
 					noise.Minimum = op.Number( "m_flOutputMin" );
 					noise.Maximum = op.Number( "m_flOutputMax", 100 );
@@ -68,10 +91,8 @@ sealed partial class ParticleConverter
 		}
 	}
 
-	ParticleEmitter AddEmitter( GameObject go )
+	ParticleEmitter AddEmitter( GameObject go, KV shape )
 	{
-		var shape = initializers.FirstOrDefault( op => op.Text( "_class" ) is
-			"C_INIT_RingWave" or "C_INIT_CreateWithinSphere" or "C_INIT_CreateWithinSphereTransform" or "C_INIT_CreateWithinBox" );
 		ParticleEmitter emitter;
 		switch ( shape.Text( "_class" ) )
 		{
@@ -109,7 +130,7 @@ sealed partial class ParticleConverter
 				sphere.Radius = shape.Number( "m_fRadiusMax" );
 				sphere.MinimumRadius = shape.Number( "m_fRadiusMin" );
 				sphere.Velocity = 0;
-				sphere.RadialVelocity = Range( shape.Number( "m_fSpeedMin" ), shape.Number( "m_fSpeedMax" ) );
+				if ( !WarpRadialSpeed( shape ) ) sphere.RadialVelocity = Range( shape.Number( "m_fSpeedMin" ), shape.Number( "m_fSpeedMax" ) );
 				sphere.LocalDirection = shape.Flag( "m_bLocalCoords" );
 				sphere.DistanceBias = shape.Vector( "m_vecDistanceBias", Vector3.One );
 				sphere.NormalizeBias = sphere.DistanceBias != Vector3.One;

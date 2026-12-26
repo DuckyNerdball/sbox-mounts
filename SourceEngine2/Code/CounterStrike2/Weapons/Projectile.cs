@@ -84,7 +84,7 @@ public sealed partial class Projectile : Component
 		// grenades and decoys also have to come to rest.
 		var delay = Kind switch
 		{
-			"c4" => 40,
+			"c4" => PlantedC4.Timer + 1,
 			"smokegrenade" => SmokeDelay,
 			"decoy" => 2,
 			"molotov" or "incgrenade" => 129f / 64,
@@ -95,7 +95,7 @@ public sealed partial class Projectile : Component
 		if ( !Incendiary || Application.IsHeadless ) return;
 		flight = WeaponLibrary.Sound( $"{Kind}.Throw.Loop" )?.PlayLoop( GameObject ) ?? default;
 		var name = Kind == "molotov" ? "weapon_molotov_thrown" : "weapon_incend_thrown";
-		trail = Attach( $"{Kind}_particle", $"weapons/cs_weapon_fx/{name}", fuse );
+		trail = Attach( $"{Kind}_particle", $"weapons/cs_weapon_fx/{name}", 0 );
 	}
 
 	internal GameObject Attach( string attachment, string particle, float lifetime )
@@ -123,13 +123,19 @@ public sealed partial class Projectile : Component
 		if ( Kind != "c4" && !atRest && steps < flightLimit && !AdvanceFlight() ) return;
 		if ( fuse > 0 )
 		{
-			bomb?.Tick( fuse );
+			bomb?.Tick( fuse.Passed, Site );
+			return;
+		}
+		if ( bomb.IsValid() )
+		{
+			if ( !active ) Detonate( WorldPosition );
+			active = true;
+			if ( !bomb.AdvanceWave( this, -fuse.Relative ) ) GameObject.Destroy();
 			return;
 		}
 		if ( Incendiary )
 		{
-			var floor = Scene.Trace.Ray( WorldPosition, WorldPosition + Vector3.Down * 128 )
-				.IgnoreGameObjectHierarchy( GameObject ).WithoutTags( "trigger", "playerclip", "projectile" ).Run();
+			var floor = WorldTrace.FromTo( WorldPosition, WorldPosition + Vector3.Down * 128 ).Run();
 			if ( floor.Hit && !floor.StartedSolid && floor.Normal.z >= Inferno.FloorNormal )
 				Ignite( floor.EndPosition + Vector3.Up );
 			else
@@ -152,7 +158,7 @@ public sealed partial class Projectile : Component
 			{
 				if ( Kind == "smokegrenade" ) SmokeCloud.Create( GetComponent<ModelRenderer>(), smokeOffset );
 				Detonate( WorldPosition );
-				if ( Kind is "hegrenade" or "c4" ) Blast();
+				if ( Kind == "hegrenade" ) Blast();
 				GameObject.Destroy();
 				return;
 			}
@@ -219,7 +225,7 @@ public sealed partial class Projectile : Component
 		var (particle, sound) = Kind switch
 		{
 			"hegrenade" => ("explosions_fx/explosion_hegrenade", "BaseGrenade.Explode"),
-			"c4" => ("explosions_fx/explosion_c4_500", "c4.explode"),
+			"c4" => ("explosions_fx/explosion_c4_500", "c4.shockwave.boom"),
 			"flashbang" => ("explosions_fx/explosion_flashbang", "Flashbang.Explode"),
 			"smokegrenade" => (null, "BaseSmokeEffect.Sound"),
 			"decoy" => ("explosions_fx/explosion_hegrenade_brief", "BaseGrenade.Explode"),
@@ -231,6 +237,12 @@ public sealed partial class Projectile : Component
 		};
 		if ( Kind is "hegrenade" or "c4" ) SmokeCloud.Disperse( Scene, new Line( position, position ), true );
 		if ( Kind == "flashbang" ) Flashbang.Blind( Scene, position );
+		if ( Kind == "c4" )
+		{
+			// The shockwave sound leads the impact by 0.2 seconds, even for distant listeners.
+			var travel = Sound.Listener.Position.Distance( position ) / PlantedC4.WaveSpeed;
+			WeaponLibrary.Sound( "c4.shockwave.hit" )?.Play( position, travelTime: System.MathF.Max( 0, travel - 0.2f ) );
+		}
 		if ( WeaponLibrary.Sound( sound ) is { } audio ) audio.Play( position );
 		if ( particle is not null && WeaponModel.Particle( $"particles/{particle}.vpcf" ) is { } effect )
 			WeaponModel.Spawn( effect, new Transform( position ), duration: 7 );

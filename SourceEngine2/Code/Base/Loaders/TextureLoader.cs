@@ -1,11 +1,32 @@
 using Sandbox;
 using Sandbox.Mounting;
+using System;
+using static System.Buffers.Binary.BinaryPrimitives;
 
 namespace SourceEngine2.Base;
 
 sealed class TextureLoader( Content content, string file ) : ResourceLoader
 {
 	protected override object Load() => content.ReadTexture( Path, file );
+
+	// VTEX v1 stores the signed motion range after the display rectangle in
+	// VTEX_EXTRA_DATA_METADATA. CompiledTexture doesn't expose that field.
+	internal static short MotionDistance( ReadOnlySpan<byte> data )
+	{
+		if ( data.Length < 40 || ReadUInt16LittleEndian( data ) != 1 ) return 0;
+		int start = 32 + ReadInt32LittleEndian( data[32..] );
+		int count = ReadInt32LittleEndian( data[36..] );
+		if ( (uint)start > data.Length || count > (data.Length - start) / 12 ) return 0;
+		for ( int i = 0; i < count; i++ )
+		{
+			int entry = start + i * 12;
+			if ( ReadInt32LittleEndian( data[entry..] ) != 3 ) continue;
+			int offset = entry + 4 + ReadInt32LittleEndian( data[(entry + 4)..] );
+			if ( (uint)offset > data.Length - 8 || ReadInt32LittleEndian( data[(entry + 8)..] ) < 8 ) break;
+			return ReadInt16LittleEndian( data[(offset + 6)..] );
+		}
+		return 0;
+	}
 
 	protected override ResourceLoader ResolveChild( string name, out ResourceType type )
 	{

@@ -47,7 +47,8 @@ public sealed partial class Firearm : Weapon
 	int zoom, resumeZoom, remaining;
 	double nextShot, nextSecondary;
 	TimeUntil nextRound, nextNoise, nextFlyby;
-	TimeUntil? hammer, recharge, silencer;
+	TimeUntil? hammer, silencer;
+	IDisposable recharge;
 	TimeSince zoomChanged;
 	(float Fov, float Weight) fromZoom;
 
@@ -68,6 +69,12 @@ public sealed partial class Firearm : Weapon
 			Damage = data.Int( "m_nDamage" ), Pellets = data.Int( "m_nNumBullets" ), Range = Value( "m_flRange" ), Radius = 0,
 			SpreadBase = Degrees( PrimaryAccuracy.Spread + PrimaryAccuracy.Stand ),
 			SpreadGrowth = Degrees( PrimaryAccuracy.Fire ), SpreadRecovery = PrimaryAccuracy.RecoveryStand
+		};
+		Npc = Npc with
+		{
+			MaxRange = Math.Min( Npc.MaxRange, Ballistics.Range ),
+			BurstMin = Math.Min( Npc.BurstMin, data.Clip ),
+			BurstMax = Math.Min( Npc.BurstMax, data.Clip )
 		};
 		PrimaryDelay = Value( "m_flCycleTime" );
 		PrimaryAutomatic = data.Flag( "m_bIsFullAuto" );
@@ -236,19 +243,23 @@ public sealed partial class Firearm : Weapon
 		View?.Play( detach ? "silencer_detach" : "silencer_attach" );
 	}
 
-	// Replicated ammo and movement can lag the volley. Send the shooter's variant with the shot.
+	// Share the shooter's ray origin across pellets. A remote player's eyes can be behind the shot or offset from the camera.
 	[Rpc.Broadcast( NetFlags.OwnerOnly )]
-	void AlternateShot( ShotEffect[] volley, Gesture action, bool accurate, bool lowAmmo )
+	void PlayVolley( ShotEffect[] volley, Vector3 origin, Gesture action, bool accurate, bool lowAmmo )
 	{
+		if ( volley is null ) return;
 		foreach ( var shot in volley )
-			PlayShot( shot, action, accurate ? AccurateShot : null, lowAmmo );
+			PlayShot( shot, shot.Origin ?? origin, action, accurate ? AccurateShot : null, lowAmmo );
 	}
 
-	protected override void OnShootEffects( ShotEffect shot ) => PlayShot( shot, Gesture.Shoot );
-
-	void PlayShot( ShotEffect shot, Gesture action, SoundEvent soundOverride = null, bool lowAmmo = false )
+	protected override void OnShootEffects( ShotEffect shot )
 	{
 		var start = shot.Origin ?? (!IsProxy ? base.AimRay.Position : Owner.IsValid() ? Owner.EyeTransform.Position : GetMuzzleTransform().Position);
+		PlayShot( shot, start, Gesture.Shoot );
+	}
+
+	void PlayShot( ShotEffect shot, Vector3 start, Gesture action, SoundEvent soundOverride = null, bool lowAmmo = false )
+	{
 		var path = new Line( start, shot.HitPosition );
 		SmokeCloud.Disperse( Scene, path );
 		PlayFlyby( path );
@@ -262,15 +273,18 @@ public sealed partial class Firearm : Weapon
 				nextNoise = 0.25f;
 			}
 			PlayWeaponSound( soundOverride ?? (Suppressed ? SuppressedShot : null) ?? NormalShot );
-			if ( lowAmmo ) PlayWeaponSound( LowAmmo );
+			// In live CS2 an AK warns at six rounds for listeners and five for the shooter.
+			if ( lowAmmo && (IsProxy || Rounds < ClipMaxSize / 5) ) PlayWeaponSound( LowAmmo );
+			if ( Taser && IsHeld && UsesAmmo ) BeginRecharge();
 			PendingGesture = action;
 		}
 		if ( WeaponModel is WeaponModel model )
 		{
 			if ( !shot.NoEvents ) model.PrepareShot( this, action );
+			// Visual tracers start at the animated muzzle unless the bullet just exited cover.
 			model.Trace( shot );
 		}
-		base.OnShootEffects( shot );
+		base.OnShootEffects( shot with { Origin = start } );
 	}
 
 	void PlayFlyby( Line path )
@@ -406,7 +420,7 @@ public sealed partial class Firearm : Weapon
 		if ( !ShowCrosshair || Zoomed && Owner is not { ThirdPerson: true } ) return;
 		var camera = Scene.Camera;
 		var height = camera.ScreenRect.Height;
-		var focal = height * 0.5f * ViewMotion.ProjectionAspect( camera ) / MathF.Tan( camera.FieldOfView.DegreeToRadian() * 0.5f );
+		var focal = Crosshair.FocalLength( camera );
 		if ( Crosshair.FollowRecoil && Owner is { ThirdPerson: false } && HasPunch )
 		{
 			var recoil = Recoil( Time.NowDouble ) - cameraKick;
@@ -478,13 +492,13 @@ public sealed partial class Firearm : Weapon
 		reloadEnd = 0;
 		reloadHeld = null;
 		requestedSilent = false;
-		if ( Networking.IsHost ) SilentReload = false;
+		if ( Networking.IsHost && SilentReload ) ApplySilentReload( false );
 	}
 
 	protected override void OnUpdate()
 	{
 		base.OnUpdate();
-		if ( Networking.IsHost && SilentReload && !IsReloading && reloadEnd <= 0 ) SilentReload = false;
+		if ( Networking.IsHost && SilentReload && !IsReloadActionActive ) ApplySilentReload( false );
 		if ( HasSight && View is { } view )
 		{
 			var amount = AimFraction;
@@ -492,21 +506,38 @@ public sealed partial class Firearm : Weapon
 			view.Renderer.Animation.Parameters.TrySet( "weapon_ironsight_amount", amount );
 		}
 		if ( Clip1 <= predictedClip ) predictedClip = null;
-		if ( !Taser || !Networking.IsHost || Clip1 > 0 ) return;
-		recharge ??= 30;
-		if ( recharge.Value <= 0 )
-		{
-			Clip1 = 1;
-			recharge = null;
-			ChargeReady();
-		}
+		if ( Taser && Clip1 == 0 ) BeginRecharge();
 	}
 
-	[Rpc.Broadcast( NetFlags.HostOnly )]
-	void ChargeReady()
+	void BeginRecharge()
 	{
-		predictedClip = null;
-		if ( IsActive ) WeaponLibrary.Sound( "Weapon_Taser.ChargeReady" )?.Play( WorldPosition, GameObject );
+		if ( recharge is not null ) return;
+
+		// Inventory disables holstered items. The Zeus still recharges and signals ready in the pocket.
+		TimeUntil ready = 30;
+		var empty = Clip1 == 0;
+		recharge = Scene.AddHook( GameObjectSystem.Stage.FinishUpdate, 0, Tick, nameof( Firearm ), "Recharge Zeus" );
+
+		void Tick()
+		{
+			if ( this.IsValid() )
+			{
+				// The shot can reach a client before the empty magazine snapshot.
+				empty |= Clip1 == 0;
+				if ( !empty && ready > 0 ) return;
+				if ( Clip1 == 0 )
+				{
+					if ( !Networking.IsHost || ready > 0 ) return;
+					Clip1 = 1;
+				}
+
+				predictedClip = null;
+				if ( IsHeld ) PlayWeaponSound( WeaponLibrary.Sound( "Weapon_Taser.ChargeReady" ) );
+			}
+
+			recharge.Dispose();
+			recharge = null;
+		}
 	}
 
 	protected override bool OnValidateShotClaim( in ShotClaim claim )

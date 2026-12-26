@@ -7,7 +7,7 @@ using KV = System.Collections.Generic.Dictionary<string, object>;
 
 namespace SourceEngine2.CounterStrike2;
 
-// Resolve the viewmodel graph's clip slots and selector weights once, when the weapon loads.
+// Resolve graph clip slots and selector weights once, when the weapon loads.
 sealed class WeaponClips : Dictionary<string, string>
 {
 	internal static string Variation( WeaponData data )
@@ -114,9 +114,10 @@ sealed class WeaponClips : Dictionary<string, string>
 		[Gesture.HeavyBackstab] = ("heavy_backstab", "HeavyBackstab", "HeavyBackstabA")
 	};
 
-	internal Dictionary<string, string> Swings { get; private set; }
+	internal Dictionary<string, string> WorldSlots { get; private set; }
+	internal WeaponBlends WorldBlends { get; private set; }
 
-	static Dictionary<string, string> AttackSlots( KV graph )
+	static Dictionary<string, string> ClipSlots( KV graph, string group )
 	{
 		var nodes = graph.Items( "m_nodes" );
 		var paths = graph.Items( "m_nodePaths" );
@@ -125,7 +126,7 @@ sealed class WeaponClips : Dictionary<string, string>
 		for ( int i = 0; i < nodes.Length && i < paths.Length; i++ )
 		{
 			if ( nodes[i] is not KV node || node.GetValueOrDefault( "m_nDataSlotIdx" ) is not { } index
-				|| paths[i] is not string path || !path.Contains( "/KnifeSlashOptions" ) ) continue;
+				|| paths[i] is not string path || !path.Contains( group ) ) continue;
 			var slot = Convert.ToInt32( index );
 			if ( (uint)slot >= resources.Length || resources[slot] is not string clip || !clip.EndsWith( ".vnmclip" ) ) continue;
 			var name = path[(path.LastIndexOf( '/' ) + 1)..];
@@ -162,12 +163,28 @@ sealed class WeaponClips : Dictionary<string, string>
 		result.Blends.Read( graph, variation != "" ? "actions" : data.Name == "c4" ? "WPN/Equipment/SM/C4/SM" : "WPN/Equipment/SM/HealthShot/SM", belt );
 		if ( data.Knife )
 		{
-			var view = AttackSlots( graph );
+			const string group = "/KnifeSlashOptions";
+			var view = ClipSlots( graph, group );
 			foreach ( var strike in Strikes.Values )
 				if ( view.TryGetValue( strike.View, out var clip ) ) result[strike.Name] = $"mount://cs2/{clip}.anim";
 
 			var key = data.WorldKey == "navaja" ? "navajo" : data.WorldKey;
-			result.Swings = AttackSlots( library.Graph( $"_knife.vnmgraph+{key}", "worldmodel" ) );
+			result.WorldSlots = ClipSlots( library.Graph( $"_knife.vnmgraph+{key}", "worldmodel" ), "SM/" );
+		}
+		else if ( variation.StartsWith( "_gun" ) )
+		{
+			var world = library.Graph( variation switch
+			{
+				"_gun_elites" => "_gun.vnmgraph+elites",
+				"_gun_revolver" => "_gun.vnmgraph+revolver",
+				_ => variation
+			}, "worldmodel" );
+			result.WorldSlots = ClipSlots( world, "SM/" );
+			if ( !data.ReloadByShell && result.ContainsKey( "reload_silent" ) && result.WorldSlots.ContainsKey( "reload" ) )
+			{
+				result.WorldBlends = new WeaponBlends();
+				result.WorldBlends.Read( world, "SM/Reload/SM" );
+			}
 		}
 		// A spare front magazine has its own draw after the first reload.
 		if ( !result.ContainsKey( "reload2" ) ) result.Remove( "draw2" );

@@ -1,4 +1,5 @@
 using Sandbox;
+using Sandbox.Mounting;
 using SourceEngine2.Formats;
 using System;
 using System.Linq;
@@ -10,6 +11,401 @@ namespace SourceEngine2.Base;
 
 sealed partial class ParticleConverter
 {
+	// Compiled particle files omit both defaults independently, including an enabled 15-unit fade.
+	static float DepthFeather( KV renderer ) => renderer.Text( "m_nFeatheringMode" ) is
+		"PARTICLE_DEPTH_FEATHERING_ON_REQUIRED" or "PARTICLE_DEPTH_FEATHERING_ON_OPTIONAL"
+		? renderer.Number( "m_flFeatheringMaxDist", 15 ) : 0;
+
+	Color SpriteTint( KV renderer )
+	{
+		var rgb = renderer.Vector( "m_vecColorScale", renderer.Vector( "m_ColorScale", Vector3.One * 255 ) / 255 );
+		return new( rgb.x, rgb.y, rgb.z, ControlValue( renderer.Input( "m_flAlphaScale" ) ) ?? renderer.Number( "m_flAlphaScale", 1 ) );
+	}
+
+	void ConfigureSpriteAppearance( ParticleEffect effect, KV renderer )
+	{
+		effect.Brightness = renderer.Value( "m_flOverbrightFactor", 1 );
+		effect.Tint = SpriteTint( renderer );
+		effect.SheetSequence = renderer.Text( "_class" ) is "C_OP_RenderSprites" or "C_OP_RenderTrails" or "C_OP_RenderRopes";
+		effect.SequenceId = data.Index( "m_nConstantSequenceNumber" );
+		effect.SequenceSpeed = renderer.Text( "m_nAnimationType" ) == "ANIMATION_TYPE_MANUAL_FRAMES" ? 0 : renderer.Value( "m_flAnimationRate", 0.1f );
+		effect.SequenceTime = 0;
+		effect.SnapToFrame = !renderer.Flag( "m_bBlendFramesSeq0", true );
+		effect.SequenceFitToLifetime = renderer.Text( "m_nAnimationType" ) == "ANIMATION_TYPE_FIT_LIFETIME";
+	}
+
+	internal static IEnumerable<KV> SheetLookups( KV renderer ) => renderer.Entries( "m_vecTexturesInput" ).Where( layer =>
+		layer.Flag( "m_bEnabled", true ) && layer.Flag( "m_bReplaceTextureWithGradient" )
+		&& layer.Text( "m_nTextureType" ) == "SPRITECARD_TEXTURE_1D_COLOR_LOOKUP" );
+
+	// Several layers can share one motion texture. Read its signed displacement
+	// once during prefab conversion. The texture itself still streams from the mount.
+	Dictionary<string, short> motionDistances;
+
+	short MotionDistance( string file )
+	{
+		if ( parent is not null ) return parent.MotionDistance( file );
+		motionDistances ??= [];
+		if ( motionDistances.TryGetValue( file, out var pixels ) ) return pixels;
+		return motionDistances[file] = content.ReadDependency( file ) is { } bytes
+			? TextureLoader.MotionDistance( CompiledResource.Read( bytes ).GetBlock( "DATA" ) ) : (short)0;
+	}
+
+	void ConfigureMotionSheet( ParticleMaskedSprite.Layer layer, KV renderer )
+	{
+		var input = renderer.Entries( "m_vecTexturesInput" ).FirstOrDefault( t =>
+			t.Flag( "m_bEnabled", true ) && t.Text( "m_nTextureType" ) == "SPRITECARD_TEXTURE_ANIMMOTIONVEC" );
+		var file = input.Text( "m_hTexture" );
+		if ( content.FindDependency( file, ResourceType.Texture ) is not { } path ) return;
+		var distance = MotionDistance( file );
+		if ( distance == 0 ) return;
+		var motion = Texture.Load( path, false );
+		if ( !motion.IsValid() || motion.IsError || motion.SequenceCount != layer.Sheet.SequenceCount ) return;
+		for ( int i = 0; i < motion.SequenceCount; i++ )
+			if ( motion.GetSequenceFrameCount( i ) != layer.Sheet.GetSequenceFrameCount( i ) ) return;
+
+		layer.Motion = motion;
+		layer.MotionDistance = distance;
+	}
+
+	GameObject EffectRoot => parent?.EffectRoot ?? Root;
+
+	// Each bloom card has its own material and geometry but follows the same particles.
+	bool AddBloom( ParticleEffect effect, KV renderer )
+	{
+		if ( renderer.Text( "_class" ) is not ("C_OP_RenderSprites" or "C_OP_RenderTrails") ) return false;
+		if ( content.FindDependency( TextureName( renderer ), ResourceType.Texture ) is not { } path ) return false;
+		if ( BloomLayer( renderer, path ) is not { } layer ) return false;
+		// A bloom-only effect has no base renderer to consume the material tint.
+		if ( renderer == renderers[0] )
+		{
+			effect.Tint = Color.White;
+			effect.Brightness = 1;
+		}
+		EffectRoot.GetOrAddComponent<ParticleBloom>().Cards.Add( new() { Source = effect, Layer = layer } );
+		return true;
+	}
+
+	ParticleMaskedSprite.Layer BloomLayer( KV renderer, string path )
+	{
+		var input = renderer.Entries( "m_vecTexturesInput" ).FirstOrDefault( t => t.Flag( "m_bEnabled", true ) );
+		if ( input.Text( "m_nTextureChannels" ) == "SPRITECARD_TEXTURE_CHANNEL_MIX_RALPHA" )
+			return RedAlphaLayer( renderer, path );
+
+		var tint = SpriteTint( renderer );
+		if ( SheetLookups( renderer ).Any() ) return GradientLayer( renderer, path, tint );
+		if ( renderer.Text( "m_nOrientationType" ) is not (null or "PARTICLE_ORIENTATION_ALIGN_TO_PARTICLE_NORMAL") ) return null;
+
+		var layer = MaskedLayer( renderer, path, false );
+		if ( layer is null )
+		{
+			var sheet = Texture.Load( path, false );
+			if ( !sheet.IsValid() || sheet.IsError ) return null;
+			layer = new() { Sheet = sheet, Plain = true };
+			layer.Aligned = renderer.Text( "m_nOrientationType" ) == "PARTICLE_ORIENTATION_ALIGN_TO_PARTICLE_NORMAL";
+			ConfigureMotionSheet( layer, renderer );
+		}
+		if ( layer.HasControls ) return null;
+		ConfigureLayer( layer, renderer, tint );
+		if ( renderer.Text( "_class" ) == "C_OP_RenderTrails" ) ConfigureTrail( layer, renderer );
+		return layer;
+	}
+
+	static void ConfigureLayer( ParticleMaskedSprite.Layer layer, KV renderer, Color tint )
+	{
+		var sheet = renderer.Entries( "m_vecTexturesInput" ).FirstOrDefault( t => t.Flag( "m_bEnabled", true ) );
+		layer.RgbAlpha = sheet.Text( "m_nTextureChannels" ) == "SPRITECARD_TEXTURE_CHANNEL_MIX_RGBA_RGBALPHA";
+		var controls = sheet.Input( "m_TextureControls" );
+		if ( controls.Flag( "m_bClampUVs" ) )
+			layer.SheetUV = new( controls.Number( "m_flFinalTextureScaleU", 1 ), controls.Number( "m_flFinalTextureScaleV", 1 ),
+				controls.Number( "m_flFinalTextureOffsetU" ), controls.Number( "m_flFinalTextureOffsetV" ) );
+
+		layer.RadiusScale = renderer.Number( "m_flRadiusScale", 1 );
+		layer.CenterOffset = renderer.Number( "m_flCenterYOffset" );
+		layer.DepthFeather = DepthFeather( renderer );
+		layer.Desaturation = renderer.Number( "m_flDesaturation" );
+		if ( renderer.Flag( "m_bDistanceAlpha" ) && renderer.Flag( "m_bSoftEdges" ) )
+		{
+			var start = renderer.Number( "m_flEdgeSoftnessStart", 0.5f );
+			var end = renderer.Number( "m_flEdgeSoftnessEnd", 0.5f );
+			layer.SoftEdges = new( Math.Min( start, end ), Math.Max( start, end ) );
+		}
+		layer.SizeFade = new( renderer.Number( "m_flStartFadeSize" ), renderer.Number( "m_flEndFadeSize" ) );
+		// Literal colour inputs are sRGB bytes. Vector inputs are already linear.
+		if ( renderer.Input( "m_vecColorScale" ).Text( "m_nType" ) == "PVEC_TYPE_LITERAL_COLOR" )
+			tint = tint.ToColor32().ToColor( srgb: true ).WithAlpha( tint.a );
+
+		// Keep renderer multipliers above one out of the packed vertex color.
+		layer.Tint = tint * new Color( renderer.Number( "m_flOverbrightFactor", 1 ), 1 );
+	}
+
+	bool AddGradientSheet( ParticleEffect effect, KV renderer, string path )
+	{
+		if ( renderer != renderers[0] )
+		{
+			if ( effect.GameObject.GetComponent<ParticleMaskedSprite>( true ) is not { BaseLayer.Lookup: not null, Emission: null } batch ) return false;
+			batch.Emission = GradientLayer( renderer, path, SpriteTint( renderer ) );
+			return batch.Emission is not null;
+		}
+
+		if ( GradientLayer( renderer, path, effect.Tint ) is not { } layer ) return false;
+		var draw = effect.GameObject.AddComponent<ParticleMaskedSprite>();
+		draw.Source = effect;
+		draw.BaseLayer = layer;
+		effect.Tint = Color.White;
+		effect.Brightness = 1;
+		return true;
+	}
+
+	static bool SupportsGradientSprite( KV renderer, KV lookup )
+	{
+		if ( renderer.Text( "m_nAnimationType" ) != "ANIMATION_TYPE_MANUAL_FRAMES" || renderer.Text( "m_nOrientationType" ) is not null ) return false;
+		return Additive( renderer ) || (renderer.Number( "m_flAddSelfAmount" ) >= 1
+			&& (lookup.Text( "m_nTextureBlendMode" ) == "SPRITECARD_TEXTURE_BLEND_REPLACE"
+				|| renderer.Flag( "m_bDistanceAlpha" ) && renderer.Flag( "m_bSoftEdges" )));
+	}
+
+	ParticleMaskedSprite.Layer GradientLayer( KV renderer, string path, Color tint )
+	{
+		var trail = renderer.Text( "_class" ) == "C_OP_RenderTrails";
+		using var lookups = SheetLookups( renderer ).GetEnumerator();
+		if ( !lookups.MoveNext() ) return null;
+		var lookup = lookups.Current;
+		if ( !renderer.Flag( "m_bOnlyRenderInEffectsBloomPass" ) )
+		{
+			if ( trail && renderer.Index( "m_nPrevPntSource" ) != 17 ) return null;
+			if ( !trail && !SupportsGradientSprite( renderer, lookup ) ) return null;
+		}
+		if ( content.FindDependency( file, ResourceType.PrefabFile ) is not { } prefab ) return null;
+		var sheet = Texture.Load( path, false );
+		if ( !sheet.IsValid() || sheet.IsError || sheet.SequenceCount == 0 ) return null;
+		var index = Array.IndexOf( data.Items( "m_Renderers" ), renderer );
+		var ramp = Texture.Load( $"{prefab}/gradient_{index}.vtex", false );
+		if ( !ramp.IsValid() || ramp.IsError ) return null;
+
+		var layer = new ParticleMaskedSprite.Layer
+		{
+			Sheet = sheet,
+			Lookup = ramp,
+			FitLifetime = renderer.Text( "m_nAnimationType" ) == "ANIMATION_TYPE_FIT_LIFETIME",
+			FrameScale = frameScale,
+			LookupBlend = lookup.Number( "m_flTextureBlend", 1 ),
+			ReplaceColor = lookup.Text( "m_nTextureBlendMode" ) == "SPRITECARD_TEXTURE_BLEND_REPLACE",
+			LookupRgbOnly = lookup.Text( "m_nTextureChannels" ) == "SPRITECARD_TEXTURE_CHANNEL_MIX_RGB",
+			LookupTransition = lookups.MoveNext() ? RendererCurve( lookups.Current.Input( "m_flTextureBlend" ) ) : null
+		};
+		ConfigureLayer( layer, renderer, tint );
+		ConfigureMotionSheet( layer, renderer );
+		ConfigureZoomMask( layer, renderer );
+		if ( trail ) ConfigureTrail( layer, renderer );
+		return layer;
+	}
+
+	void ConfigureZoomMask( ParticleMaskedSprite.Layer layer, KV renderer )
+	{
+		foreach ( var input in renderer.Entries( "m_vecTexturesInput" ) )
+		{
+			if ( !input.Flag( "m_bEnabled", true ) || input.Text( "m_nTextureType" ) != "SPRITECARD_TEXTURE_ZOOM"
+				|| input.Text( "m_nTextureBlendMode" ) != "SPRITECARD_TEXTURE_BLEND_SUBTRACT" ) continue;
+
+			var controls = input.Input( "m_TextureControls" );
+			if ( controls.Text( "m_nPerParticleZoom" ) != "SPRITECARD_TEXTURE_PP_SCALE_PARTICLE_AGE" ) continue;
+			var channels = input.Text( "m_nTextureChannels" );
+			if ( channels is not (null or "SPRITECARD_TEXTURE_CHANNEL_MIX_RGBA" or "SPRITECARD_TEXTURE_CHANNEL_MIX_RGB_A") ) continue;
+			if ( content.FindDependency( input.Text( "m_hTexture" ), ResourceType.Texture ) is not { } path ) return;
+			var mask = Texture.Load( path, false );
+			if ( !mask.IsValid() || mask.IsError ) return;
+			layer.Mask = mask;
+			layer.ZoomRate = controls.Number( "m_flZoomScale", 1 );
+			layer.MaskStrength = input.Number( "m_flTextureBlend", 1 );
+			layer.MaskUsesSheetAlpha = channels == "SPRITECARD_TEXTURE_CHANNEL_MIX_RGB_A";
+			return;
+		}
+	}
+
+	void ConfigureTrail( ParticleMaskedSprite.Layer layer, KV renderer )
+	{
+		layer.FromVelocity = renderer.Index( "m_nPrevPntSource" ) != 17;
+		layer.LengthFade = renderer.Number( "m_flLengthFadeInTime" );
+		layer.MinLength = renderer.Number( "m_flMinLength" );
+		layer.Head = renderer.Number( "m_flRadiusHeadTaper", 1 );
+		layer.Length = TrailTime( renderer.Number( "m_flLengthScale", 1 ) );
+		layer.MaxLength = renderer.Number( "m_flMaxLength", 2000 );
+		layer.ForwardShift = renderer.Number( "m_flForwardShift" );
+		layer.RadiusLimit = renderer.Number( "m_flConstrainRadiusToLengthRatio", 1 );
+		layer.Taper = renderer.Number( "m_flRadiusTaper", 1 );
+		layer.TailAlpha = renderer.Number( "m_flTailAlphaScale", 1 );
+		if ( layer.FromVelocity ) return;
+
+		foreach ( var op in initializers )
+		{
+			if ( op.Text( "_class" ) != "C_INIT_InitVec" || op.Index( "m_nOutputField" ) != 17 ) continue;
+			var value = op.Input( "m_InputValue" );
+			if ( value.Text( "m_nType" ) == "PVEC_TYPE_PARTICLE_VECTOR" && value.Index( "m_nVectorAttribute" ) == 21 )
+				layer.NormalOffset = value.Vector( "m_vVectorAttributeScale", Vector3.One );
+		}
+
+		foreach ( var op in operators )
+		{
+			if ( op.Text( "_class" ) != "C_OP_SetVec" || op.Index( "m_nOutputField" ) != 17
+				|| op.Text( "m_nSetMethod" ) != "PARTICLE_SET_ADD_TO_CURRENT_VALUE" ) continue;
+
+			var value = op.Input( "m_InputValue" );
+			if ( value.Text( "m_nType" ) == "PVEC_TYPE_LITERAL" )
+				layer.AnchorStep += value.Vector( "m_vLiteralValue" );
+			else if ( value.Text( "m_nType" ) == "PVEC_TYPE_PARTICLE_VECTOR" && value.Index( "m_nVectorAttribute" ) == 21 )
+				layer.NormalStep += value.Vector( "m_vVectorAttributeScale", Vector3.One );
+		}
+	}
+
+	bool AddRedAlphaSprite( ParticleEffect effect, KV renderer, string path )
+	{
+		if ( RedAlphaLayer( renderer, path ) is not { } layer ) return false;
+		var draw = effect.GameObject.AddComponent<ParticleMaskedSprite>();
+		draw.Source = effect;
+		draw.BaseLayer = layer;
+		if ( renderer == renderers[0] )
+		{
+			effect.Brightness = 1;
+			effect.Tint = Color.White;
+		}
+		return true;
+	}
+
+	ParticleMaskedSprite.Layer RedAlphaLayer( KV renderer, string path )
+	{
+		var color = renderer.Input( "m_vecColorScale" );
+		if ( renderer.Text( "_class" ) != "C_OP_RenderSprites" || (!Additive( renderer ) && renderer.Number( "m_flAddSelfAmount" ) <= 0) ) return null;
+		var sheet = Texture.Load( path, false );
+		if ( !sheet.IsValid() || sheet.IsError || sheet.SequenceCount == 0 ) return null;
+		var layer = new ParticleMaskedSprite.Layer { Sheet = sheet, RedAlpha = true };
+		if ( color is null || color.Text( "m_nType" ) == "PVEC_TYPE_LITERAL_COLOR" )
+		{
+			ConfigureLayer( layer, renderer, SpriteTint( renderer ) );
+			return layer;
+		}
+		if ( color.Text( "m_nType" ) != "PVEC_TYPE_FLOAT_INTERP_GRADIENT"
+			|| RendererCurve( color.Input( "m_FloatInterp" ) ) is not { } time ) return null;
+		var gradient = new Gradient();
+		foreach ( var stop in color.Input( "m_Gradient" ).Entries( "m_Stops" ) )
+			gradient.AddColor( stop.Number( "m_flPosition" ), stop.Tint( "m_Color", Color.White ) );
+		if ( gradient.Colors.Count == 0 ) return null;
+		layer.ColorOverTime = gradient;
+		layer.ColorTime = time;
+		ConfigureLayer( layer, renderer, Color.White.WithAlpha( renderer.Number( "m_flAlphaScale", 1 ) ) );
+		return layer;
+	}
+
+	bool AddMaskedSprite( ParticleEffect source, KV renderer, string path, Color? emission = null )
+	{
+		if ( renderer.Text( "_class" ) != "C_OP_RenderSprites" ) return false;
+		// Manual sheets take their frame from the particle, irrespective of playback rate.
+		if ( renderer.Text( "m_nAnimationType" ) != "ANIMATION_TYPE_MANUAL_FRAMES"
+			&& (renderer.Text( "m_nAnimationType" ) != "ANIMATION_TYPE_FIT_LIFETIME" || renderer.Number( "m_flAnimationRate" ) != 1) ) return false;
+
+		var draw = source.GameObject.GetComponent<ParticleMaskedSprite>( true );
+		if ( emission.HasValue && (draw is null || draw.Emission is not null) ) return false;
+
+		if ( MaskedLayer( renderer, path, emission.HasValue ) is not { } layer ) return false;
+		layer.DepthFeather = DepthFeather( renderer );
+		layer.Desaturation = renderer.Number( "m_flDesaturation" );
+		layer.SizeFade = new( renderer.Number( "m_flStartFadeSize" ), renderer.Number( "m_flEndFadeSize" ) );
+		if ( emission is { } tint )
+		{
+			layer.Tint = tint * new Color( renderer.Number( "m_flOverbrightFactor", 1 ), 1 );
+			draw.Emission = layer;
+			return true;
+		}
+
+		draw = source.GameObject.AddComponent<ParticleMaskedSprite>();
+		draw.Source = source;
+		draw.BaseLayer = layer;
+		if ( !layer.HasControls )
+		{
+			layer.Tint = new Color( renderer.Number( "m_flOverbrightFactor", 1 ), 1 );
+			source.Brightness = 1;
+			return true;
+		}
+		foreach ( var op in operators )
+		{
+			if ( op.Text( "_class" ) != "C_OP_SetFloat" ) continue;
+			if ( op.Index( "m_nOutputField" ) == 39 ) draw.Scale = op.Value( "m_InputValue" );
+			if ( op.Index( "m_nOutputField" ) == 40 ) draw.Offset = op.Value( "m_InputValue" );
+		}
+		return true;
+	}
+
+	ParticleMaskedSprite.Layer MaskedLayer( KV renderer, string path, bool emission )
+	{
+		var mask = renderer.Entries( "m_vecTexturesInput" ).FirstOrDefault( layer => layer.Flag( "m_bEnabled", true )
+			&& layer.Input( "m_flTextureBlend" ).Text( "m_nType" ) == "PF_TYPE_COLLECTION_AGE"
+			&& layer.Text( "m_nTextureBlendMode" ) == (emission ? null : "SPRITECARD_TEXTURE_BLEND_SUBTRACT") );
+		if ( mask is null && !emission ) return null;
+
+		var layer = new ParticleMaskedSprite.Layer();
+		if ( mask is not null )
+		{
+			var blend = mask.Input( "m_flTextureBlend" );
+			var uv = mask.Input( "m_TextureControls" );
+			if ( content.FindDependency( mask.Text( "m_hTexture" ), ResourceType.Texture ) is not { } maskPath ) return null;
+			if ( uv is not null && (uv.Text( "m_nPerParticleScale" ) != "SPRITECARD_TEXTURE_PP_SCALE_SHADER_EXTRA_DATA1"
+				|| uv.Text( "m_nPerParticleOffsetU" ) != "SPRITECARD_TEXTURE_PP_SCALE_SHADER_EXTRA_DATA2"
+				|| uv.Text( "m_nPerParticleRotation" ) != uv.Text( "m_nPerParticleScale" )
+				|| uv.Text( "m_nPerParticleOffsetV" ) != uv.Text( "m_nPerParticleOffsetU" )) ) return null;
+
+			layer.HasControls = uv is not null;
+			layer.Mask = Texture.Load( maskPath, false );
+			if ( !layer.Mask.IsValid() || layer.Mask.IsError ) return null;
+			if ( RendererCurve( blend ) is not { } curve ) return null;
+			layer.Blend = curve;
+			layer.UVOffset = new( uv.Number( "m_flFinalTextureOffsetU" ), uv.Number( "m_flFinalTextureOffsetV" ) );
+			layer.UVScale = new( uv.Number( "m_flFinalTextureScaleU", 1 ), uv.Number( "m_flFinalTextureScaleV", 1 ) );
+			layer.Rotation = uv.Number( "m_flFinalTextureUVRotation" ).DegreeToRadian();
+			layer.RandomizeOffsets = uv.Flag( "m_bRandomizeOffsets" );
+		}
+
+		layer.Sheet = Texture.Load( path, false );
+		if ( !layer.Sheet.IsValid() || layer.Sheet.IsError || layer.Sheet.SequenceCount == 0 ) return null;
+		ConfigureMotionSheet( layer, renderer );
+		return layer;
+	}
+
+	ParticleEffect AddSpriteLayer( ParticleEffect source, KV renderer )
+	{
+		var go = new GameObject( source.GameObject, true, "Emission" );
+		var layer = go.AddComponent<ParticleEffect>();
+		ConfigureSpriteAppearance( layer, renderer );
+
+		// Only the source simulates. The layer reuses its render particles until the source count drops.
+		layer.Paused = true;
+		layer.Lifetime = float.MaxValue;
+		layer.MaxParticles = source.MaxParticles;
+		var copy = go.AddComponent<ParticleSpriteLayer>();
+		copy.Source = source;
+		copy.Layer = layer;
+		return layer;
+	}
+
+	// A linear black-to-color lookup on a monochrome additive sheet is a tint.
+	// Leave the black background at zero emission, including any neutral pedestal.
+	static Color? EmissionTint( KV renderer )
+	{
+		var lookup = renderer.Entries( "m_vecTexturesInput" ).FirstOrDefault( layer => layer.Flag( "m_bEnabled", true )
+			&& layer.Flag( "m_bReplaceTextureWithGradient" ) && layer.Text( "m_nTextureType" ) == "SPRITECARD_TEXTURE_1D_COLOR_LOOKUP"
+			&& layer.Text( "m_nTextureBlendMode" ) == "SPRITECARD_TEXTURE_BLEND_REPLACE"
+			&& layer.Text( "m_nTextureChannels" ) == "SPRITECARD_TEXTURE_CHANNEL_MIX_RGB" );
+		if ( lookup is null || lookup.Input( "m_Gradient" ).Items( "m_Stops" ) is not [KV start, KV end]
+			|| start.Number( "m_flPosition" ) != 0 || end.Number( "m_flPosition" ) != 1 ) return null;
+
+		var low = start.Tint( "m_Color", Color.Black );
+		if ( low.r != low.g || low.g != low.b ) return null;
+		var high = end.Tint( "m_Color", Color.White );
+		static float Linear( float c ) => c <= 0.04045f ? c / 12.92f : MathF.Pow( (c + 0.055f) / 1.055f, 2.4f );
+		return new Color( Linear( high.r ), Linear( high.g ), Linear( high.b ) );
+	}
+
+	ParticleFloat? frameScale;
+
 	void ConfigureAppearance( ParticleEffect effect )
 	{
 		var renderer = renderers.FirstOrDefault();
@@ -22,15 +418,7 @@ sealed partial class ParticleConverter
 		effect.InitialScale = data.Number( "m_flConstantRadius", 1 ) * 2;
 		effect.Alpha = color.Length > 3 && color[3] is not null ? Convert.ToSingle( color[3] ) / 255 : 1;
 		effect.Gradient = data.Tint( "m_ConstantColor", Color.White );
-		effect.Brightness = renderer.Value( "m_flOverbrightFactor", 1 );
-		var rgb = renderer.Vector( "m_vecColorScale", renderer.Vector( "m_ColorScale", Vector3.One * 255 ) / 255 );
-		effect.Tint = new( rgb.x, rgb.y, rgb.z, ControlValue( renderer.Input( "m_flAlphaScale" ) ) ?? renderer.Number( "m_flAlphaScale", 1 ) );
-		effect.SheetSequence = renderer.Text( "_class" ) is "C_OP_RenderSprites" or "C_OP_RenderTrails" or "C_OP_RenderRopes";
-		effect.SequenceId = data.Index( "m_nConstantSequenceNumber" );
-		effect.SequenceSpeed = renderer.Text( "m_nAnimationType" ) == "ANIMATION_TYPE_MANUAL_FRAMES" ? 0 : renderer.Value( "m_flAnimationRate", 0.1f );
-		effect.SequenceTime = 0;
-		effect.SnapToFrame = !renderer.Flag( "m_bBlendFramesSeq0", true );
-		effect.SequenceFitToLifetime = renderer.Text( "m_nAnimationType" ) == "ANIMATION_TYPE_FIT_LIFETIME";
+		ConfigureSpriteAppearance( effect, renderer );
 
 		ConfigureInitialValues( effect );
 
@@ -72,7 +460,10 @@ sealed partial class ParticleConverter
 						case 7: effect.Alpha = value; break;
 						case 12: effect.Yaw = value; break;
 						case 20: effect.Pitch = value; break;
-						case 38: effect.SequenceTime = value; break;
+						case 38:
+							frameScale = op.Text( "m_nSetMethod" ) == "PARTICLE_SET_SCALE_INITIAL_VALUE" ? effect.SequenceTime : null;
+							effect.SequenceTime = value;
+							break;
 					}
 					break;
 				case "C_OP_InterpolateRadius":
@@ -232,12 +623,31 @@ sealed partial class ParticleConverter
 		effect.ApplyAlpha = false;
 	}
 
-	static Curve? CollectionCurve( KV input )
+	// Renderers tick from prefab creation. Source starts a child's curves at its delayed spawn.
+	Curve? RendererCurve( KV input )
 	{
-		if ( input.Text( "m_nType" ) != "PF_TYPE_COLLECTION_AGE" || input.Text( "m_nMapType" ) != "PF_MAP_TYPE_CURVE" ) return null;
+		if ( CollectionCurve( input ) is not { } curve ) return null;
+		curve.TimeRange += Vector2.One * delay;
+		return curve;
+	}
+
+	static Curve? CollectionCurve( KV input, float scale = 1 ) =>
+		input.Text( "m_nType" ) == "PF_TYPE_COLLECTION_AGE" ? MappingCurve( input, scale ) : null;
+
+	static Curve? MappingCurve( KV input, float scale = 1 )
+	{
+		var map = input.Text( "m_nMapType" );
+		if ( map is "PF_MAP_TYPE_REMAP" or "PF_MAP_TYPE_REMAP_BIASED" )
+		{
+			var bias = map == "PF_MAP_TYPE_REMAP_BIASED" ? (1 + input.Number( "m_flBiasParameter" )) * 0.5f : 0.5f;
+			var linear = Interpolate( input.Number( "m_flOutput0" ) * scale, input.Number( "m_flOutput1", 1 ) * scale, bias );
+			linear.TimeRange = new( input.Number( "m_flInput0" ), input.Number( "m_flInput1", 1 ) );
+			return linear;
+		}
+		if ( input.Text( "m_nMapType" ) != "PF_MAP_TYPE_CURVE" ) return null;
 		var duration = CurveDuration( input );
 		if ( duration <= 0 ) return null;
-		var curve = Spline( input, 1, duration );
+		var curve = Spline( input, scale, duration );
 		curve.TimeRange = new( 0, duration );
 		return curve;
 	}
@@ -327,29 +737,31 @@ sealed partial class ParticleConverter
 			return;
 		}
 
-		if ( field == 3 && ScalesValue( op ) )
-		{
-			if ( input.Text( "m_nType" ) == "PF_TYPE_PARTICLE_FLOAT" ) ConfigureGrowth( effect, input );
-			else if ( CollectionCurve( input ) is { } curve ) effect.GameObject.AddComponent<ParticleGrowth>().Scale = curve;
-		}
+		// Relative radius inputs must run after the initializers supplying the size.
+		if ( field == 3 && ScalesValue( op ) ) return;
 		if ( input.Text( "m_nType" ) is not ("PF_TYPE_RANDOM_UNIFORM" or "PF_TYPE_RANDOM_BIASED") ) return;
 		SetInitialValue( effect, field, op.Value( "m_InputValue", scale: field == 3 ? 2 : 1 ) );
 	}
 
-	// Fold the collection age / duration expression and its scratch attribute into a spawn curve.
-	void ConfigureGrowth( ParticleEffect effect, KV input )
+	// Fold the collection age / duration expression and its scratch attribute into spawn settings.
+	float? SpawnDuration( KV input )
 	{
-		if ( input.Text( "m_nMapType" ) != "PF_MAP_TYPE_REMAP" ) return;
+		if ( input.Text( "m_nType" ) != "PF_TYPE_PARTICLE_FLOAT" ) return null;
 		var field = input.Index( "m_nScalarAttribute" );
 		var expression = initializers.LastOrDefault( op => op.Text( "_class" ) == "C_INIT_SetAttributeToScalarExpression"
 			&& op.Index( "m_nOutputField" ) == field );
 		if ( expression.Text( "m_nExpression" ) != "SCALAR_EXPRESSION_DIVIDE"
-			|| expression.Input( "m_flInput1" ).Text( "m_nType" ) != "PF_TYPE_COLLECTION_AGE" ) return;
+			|| expression.Input( "m_flInput1" ).Text( "m_nType" ) != "PF_TYPE_COLLECTION_AGE" ) return null;
 
 		var duration = expression.Input( "m_flInput2" );
-		if ( duration.Text( "m_nType" ) != "PF_TYPE_CONTROL_POINT_COMPONENT" ) return;
+		return duration.Text( "m_nType" ) == "PF_TYPE_CONTROL_POINT_COMPONENT" ? ControlValue( duration ) ?? 0 : null;
+	}
+
+	void ConfigureGrowth( ParticleEffect effect, KV input )
+	{
+		if ( input.Text( "m_nMapType" ) != "PF_MAP_TYPE_REMAP" || SpawnDuration( input ) is not { } duration ) return;
 		var growth = effect.GameObject.AddComponent<ParticleGrowth>();
-		growth.Duration = ControlValue( duration ) ?? 0;
+		growth.Duration = duration;
 		growth.Range = new( input.Number( "m_flOutput0" ), input.Number( "m_flOutput1", 1 ) );
 	}
 
@@ -383,8 +795,12 @@ sealed partial class ParticleConverter
 		var fadeIn = operators.LastOrDefault( op => op.Text( "_class" ) is "C_OP_FadeIn" or "C_OP_FadeInSimple" );
 		var fadeOut = operators.LastOrDefault( op => op.Text( "_class" ) is "C_OP_FadeOut" or "C_OP_FadeOutSimple" );
 		var kill = operators.LastOrDefault( op => op.Text( "_class" ) == "C_OP_FadeAndKill" );
-		if ( fadeIn is null && fadeOut is null && kill is null && opacityScale is null ) return;
+		var collectionAlpha = renderers.Length == 1 ? CollectionCurve( renderers[0].Input( "m_flAlphaScale" ) ) : null;
+		if ( fadeIn is null && fadeOut is null && kill is null && opacityScale is null && collectionAlpha is null ) return;
 		var fade = effect.GameObject.AddComponent<ParticleFade>();
+		// An animated renderer scale replaces the literal fallback in the tint.
+		if ( collectionAlpha.HasValue ) effect.Tint = effect.Tint.WithAlpha( 1 );
+		fade.CollectionAlpha = collectionAlpha;
 		fade.Opacity = effect.Alpha;
 		fade.Scale = opacityScale ?? 1;
 		effect.ApplyAlpha = false;

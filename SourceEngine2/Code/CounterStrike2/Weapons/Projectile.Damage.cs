@@ -10,14 +10,6 @@ public sealed partial class Projectile
 	{
 		if ( Damage < 1 || BlastRadius <= 0 ) return;
 		var source = Attacker.IsValid() ? Attacker : GameObject;
-		if ( Kind == "c4" )
-		{
-			var info = new DamageInfo( Damage, source, GameObject );
-			info.Tags.Add( "explosion" );
-			if ( !Site.IsValid() || !Site.Blast( info, WorldPosition, BlastRadius ) )
-				RadiusDamage.ApplyDamage( new Sphere( WorldPosition, BlastRadius ), info, 1, GameObject );
-			return;
-		}
 
 		// CS2's blast radius is three standard deviations. Damage below one is discarded.
 		var origin = WorldPosition + Vector3.Up;

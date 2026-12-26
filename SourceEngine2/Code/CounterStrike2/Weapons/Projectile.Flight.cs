@@ -15,8 +15,12 @@ public sealed partial class Projectile
 	Vector3 spin;
 	float remainder;
 	int steps, flightLimit;
-	bool bounced, atRest;
+	bool bounced, hitActor, atRest;
 	byte smokeOffset;
+
+	static readonly string[] IgnoredTags = ["trigger", "playerclip", "projectile"];
+	static readonly string[] ActorTags = ["player", "playercontroller", "npc"];
+	SceneTrace WorldTrace => Scene.Trace.WithoutTags( IgnoredTags ).WithoutTags( ActorTags );
 
 	internal void Launch( Vector3 speed )
 	{
@@ -29,7 +33,8 @@ public sealed partial class Projectile
 	bool AdvanceFlight()
 	{
 		remainder += Time.Delta;
-		var trace = Scene.Trace.Size( Hull ).WithoutTags( "trigger", "playerclip", "projectile" );
+		var trace = (hitActor ? WorldTrace : Scene.Trace.WithoutTags( IgnoredTags )).Size( Hull );
+		if ( Attacker.IsValid() ) trace = trace.IgnoreGameObjectHierarchy( Attacker );
 		var position = WorldPosition;
 		while ( remainder >= Step && !atRest && steps < flightLimit )
 		{
@@ -38,9 +43,7 @@ public sealed partial class Projectile
 			var end = position + (velocity + fall * 0.5f) * Step;
 			velocity += fall;
 			var start = position;
-			var sweep = trace.FromTo( position, end );
-			if ( !bounced && Attacker.IsValid() ) sweep = sweep.IgnoreGameObjectHierarchy( Attacker );
-			var hit = sweep.Run();
+			var hit = trace.FromTo( position, end ).Run();
 			position = hit.EndPosition;
 			if ( hit.StartedSolid )
 			{
@@ -50,12 +53,27 @@ public sealed partial class Projectile
 			}
 			if ( hit.Hit )
 			{
-				if ( Incendiary && hit.Normal.z >= Inferno.FloorNormal )
+				var actor = hit.GameObject?.GetComponentInParent<PlayerController>()?.GameObject
+					?? hit.GameObject?.GetComponentInParent<Sandbox.Npcs.BaseNpc>()?.GameObject;
+				if ( Incendiary && actor is null && hit.Normal.z >= Inferno.FloorNormal )
 				{
 					Ignite( position );
 					return false;
 				}
-				Rebound( hit );
+				if ( !hitActor && actor.IsValid() )
+				{
+					// CS2 grenades bounce off one player, then only collide with the environment.
+					hitActor = true;
+					trace = trace.WithoutTags( ActorTags );
+					if ( Incendiary )
+					{
+						// Both fire grenades get four extra seconds from their original deadline.
+						const int extension = 4;
+						fuse = (double)fuse + extension;
+						flightLimit += (int)(extension / Step);
+					}
+				}
+				Rebound( hit, actor );
 				if ( !atRest )
 					position = trace.FromTo( position, position + velocity * (Step * (1 - hit.Fraction)) ).Run().EndPosition;
 			}
@@ -82,12 +100,10 @@ public sealed partial class Projectile
 		return true;
 	}
 
-	void Rebound( in SceneTraceResult hit )
+	void Rebound( in SceneTraceResult hit, GameObject actor )
 	{
 		bounced = true;
 		var normal = hit.Normal;
-		var actor = hit.GameObject?.GetComponentInParent<PlayerController>()?.GameObject
-			?? hit.GameObject?.GetComponentInParent<Sandbox.Npcs.BaseNpc>()?.GameObject;
 		if ( actor?.GetComponent<IDamageable>() is { } victim )
 		{
 			var info = new DamageInfo( 2, Attacker.IsValid() ? Attacker : GameObject, GameObject ) { Origin = WorldPosition, Position = hit.HitPosition };

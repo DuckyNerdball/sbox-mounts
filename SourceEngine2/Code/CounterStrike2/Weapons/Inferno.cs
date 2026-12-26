@@ -1,11 +1,12 @@
 using Sandbox;
+using SourceEngine2.Base;
 using System;
 using System.Collections.Generic;
 
 namespace SourceEngine2.CounterStrike2;
 
 [Hide]
-public sealed class Inferno : Component
+public sealed partial class Inferno : Component
 {
 	internal const float FloorNormal = 0.8660254f; // 30 degrees, as for CS:GO.
 
@@ -15,16 +16,18 @@ public sealed class Inferno : Component
 	const float BurnInterval = 0.2f;
 	const float ServerTick = 1f / 64;
 	float SpreadInterval => Incendiary ? ServerTick : 0.1f;
-	float BurnRadius => Incendiary ? 50 : 60;
-	float Lifetime => Incendiary ? 5.5f : 7;
+	static float Radius( bool incendiary ) => incendiary ? 50 : 60;
+	static float Duration( bool incendiary ) => incendiary ? 5.5f : 7;
+	float BurnRadius => Radius( Incendiary );
+	float Lifetime => Duration( Incendiary );
 	float Range => Incendiary ? 110 : 150;
 
 	[Sync( SyncFlags.FromHost )] bool Incendiary { get; set; }
 	[Sync( SyncFlags.FromHost )] NetList<Vector3> Flames { get; set; } = [];
 	[Sync( SyncFlags.FromHost )] int Doused { get; set; }
 
+	readonly WeaponRandom random = new();
 	readonly List<(int Parent, int Depth)> spread = [];
-	readonly List<GameObject> effects = [];
 	readonly HashSet<GameObject> targets = [];
 	GameObject attacker;
 	float damage;
@@ -36,7 +39,6 @@ public sealed class Inferno : Component
 	int nextRootStep = 1;
 	int burnStep = 1;
 	WeaponSound.Loop loop;
-	int extinguished;
 
 	internal static void Ignite( Vector3 origin, GameObject source, bool incendiary, float damagePerSecond, Vector3 velocity )
 	{
@@ -46,11 +48,24 @@ public sealed class Inferno : Component
 		fire.attacker = source;
 		fire.damage = damagePerSecond * BurnInterval;
 		fire.drift = velocity.WithZ( 0 ) * 0.003f; // inferno_velocity_factor
+		fire.random.Reset( SpreadSeed( origin, velocity ) );
 		fire.age = 0;
 		fire.nextSpread = Deadline( fire.spreadStep, fire.SpreadInterval );
 		fire.AddFlame( origin );
 		go.Enabled = true;
 		go.NetworkSpawn( true, null );
+	}
+
+	// Repeated CS2 impacts share a pattern, including the first direction across
+	// grenade types. Approximate its seed with whole units to ignore trace jitter.
+	static int SpreadSeed( Vector3 origin, Vector3 velocity )
+	{
+		int seed = (int)MathF.Floor( origin.x );
+		seed = seed * 397 ^ (int)MathF.Floor( origin.y );
+		seed = seed * 397 ^ (int)MathF.Floor( origin.z );
+		seed = seed * 397 ^ (int)MathF.Round( velocity.x );
+		seed = seed * 397 ^ (int)MathF.Round( velocity.y );
+		return seed * 397 ^ (int)MathF.Round( velocity.z );
 	}
 
 	void AddFlame( Vector3 point, int parent = -1 )
@@ -149,14 +164,14 @@ public sealed class Inferno : Component
 	{
 		var point = Flames[index];
 		var angle = attempt == 0 ? 45 : 90;
-		var yaw = parent < 0 ? Game.Random.Float( 0, 360 )
-			: Rotation.LookAt( point - Flames[parent] ).Yaw() + Game.Random.Float( -angle, angle );
+		var yaw = parent < 0 ? random.Next() * 360
+			: Rotation.LookAt( point - Flames[parent] ).Yaw() + random.Variation( angle );
 
 		// Impact velocity biases the first branches. Its influence fades over the
 		// fire's lifetime and falls to a fifth with each generation.
 		var bias = drift * ((1 - nextSpread / Lifetime) * MathF.Pow( 0.2f, depth ));
 		var direction = (Rotation.FromYaw( yaw ).Forward + bias).Normal;
-		var distance = Incendiary ? Game.Random.Float( 35, 55 ) : Game.Random.Float( 55, 75 );
+		var distance = (Incendiary ? 45 : 65) + random.Variation( 10 );
 		var offset = point - WorldPosition + direction * distance;
 		var start = point + Vector3.Up * 15;
 		var edge = WorldPosition + offset.ClampLength( Range ) + Vector3.Up * 15;
@@ -199,33 +214,5 @@ public sealed class Inferno : Component
 				break;
 			}
 		}
-	}
-
-	protected override void OnUpdate()
-	{
-		if ( Application.IsHeadless || Application.IsDedicatedServer ) return;
-		if ( effects.Count == 0 && Flames.Count > 0 )
-			loop = WeaponLibrary.Sound( "Inferno.Loop" )?.PlayLoop( GameObject ) ?? default;
-
-		if ( effects.Count < Flames.Count )
-		{
-			var name = Incendiary ? "incendiary" : "molotov";
-			var fx = WeaponModel.Particle( $"particles/inferno_fx/{name}_groundfire.vpcf" );
-			while ( effects.Count < Flames.Count )
-			{
-				int i = effects.Count;
-				effects.Add( IsDoused( i ) || !fx.IsValid() ? null : WeaponModel.Spawn( fx, new Transform( WorldTransform.PointToLocal( Flames[i] ) ), GameObject, Lifetime ) );
-			}
-		}
-		if ( Doused == extinguished ) return;
-		for ( int i = 0; i < effects.Count; i++ )
-			if ( ((Doused ^ extinguished) & (1 << i)) != 0 ) effects[i]?.Destroy();
-		extinguished = Doused;
-	}
-
-	protected override void OnDisabled()
-	{
-		loop.Stop();
-		if ( effects.Count > 0 ) WeaponLibrary.Sound( "Inferno.FadeOut" )?.Play( WorldPosition );
 	}
 }

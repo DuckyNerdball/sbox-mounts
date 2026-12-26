@@ -38,6 +38,8 @@ CreateInputTexture2D( TextureColor, Srgb, 8, "", "_color", "Material", Default4(
 Texture2D g_tColor < Channel( RGBA, Box( TextureColor ), Srgb ); SrgbRead( true ); OutputFormat( BC7 ); >;
 float4 g_vSheet < Default4( 0, 0, 0, 0 ); >;
 float2 g_vSequence < Default2( 0, 0 ); >;
+float2 g_vDetail < Default2( 0, 0 ); >;
+float4 g_vTint < Default4( 1, 1, 1, 1 ); >;
 float g_DepthFeather < Attribute( "g_DepthFeather" ); >;
 
 RenderState( CullMode, NONE );
@@ -50,14 +52,25 @@ RenderState( SrcBlend, SRC_ALPHA );
 	RenderState( DstBlend, INV_SRC_ALPHA );
 #endif
 
-[shader( "pixel" )] float4 MainPs( PixelInput i ) : SV_Target0
+float4 SampleRibbon( float2 uv )
 {
 	float2 a, b;
 	float blend;
-	Sheet::Blended( g_vSheet, g_vSequence.x, g_vSequence.y, float2( i.UV.x, frac( i.UV.y ) ), a, b, blend );
-	float4 color = lerp( g_tColor.SampleLevel( g_sBilinearClamp, a, 0 ), g_tColor.SampleLevel( g_sBilinearClamp, b, 0 ), blend );
+	Sheet::Blended( g_vSheet, g_vSequence.x, g_vSequence.y, float2( uv.x, frac( uv.y ) ), a, b, blend );
+	return lerp( g_tColor.SampleLevel( g_sBilinearClamp, a, 0 ), g_tColor.SampleLevel( g_sBilinearClamp, b, 0 ), blend );
+}
+
+[shader( "pixel" )] float4 MainPs( PixelInput i ) : SV_Target0
+{
+	float4 color = SampleRibbon( i.UV );
+	if ( g_vDetail.y > 0 )
+	{
+		float4 detail = SampleRibbon( float2( i.UV.x, i.UV.y * g_vDetail.x ) );
+		color.rgb *= lerp( 1.0, 2.0 * detail.rgb, detail.a * g_vDetail.y );
+	}
 	if ( g_DepthFeather > 0 )
 		color.a *= saturate( distance( Depth::GetWorldPosition( i.Position.xy ), i.WorldPosition ) / g_DepthFeather );
-	return color * float4( SrgbGammaToLinear( i.Color.rgb ), i.Color.a );
+	float4 tint = i.Color * g_vTint;
+	return color * float4( SrgbGammaToLinear( tint.rgb ), tint.a );
 }
 #endif

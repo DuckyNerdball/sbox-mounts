@@ -54,7 +54,9 @@ sealed partial class GameMount
 			var trigger = site.AddComponent<ModelCollider>();
 			trigger.Model = model;
 			trigger.IsTrigger = true;
-			site.AddComponent<BombSite>().DamagePath = $"{path}/baked_bomb_damage.vdata";
+			var target = site.AddComponent<BombSite>();
+			target.DamagePath = $"{path}/baked_bomb_damage.vdata";
+			target.IsSiteB = entity.GetValue<int>( "bomb_site_designation" ) == 1;
 		}
 	}
 

@@ -103,16 +103,15 @@ public sealed partial class Firearm : PlayerController.IEvents
 	public override Vector2 CurrentSpread => Degrees( Mode.Spread + Inaccuracy( Mode ) ) * SpreadScale;
 
 	// A Zeus discharge always travels straight and reports a generic hit.
-	ShotEffect Discharge()
+	ShotEffect Discharge( Ray aim )
 	{
-		var hit = BulletTrace( AimRay, Ballistics.Range, 0 ).Run();
+		var hit = BulletTrace( aim, Ballistics.Range, 0 ).Run();
 		if ( hit.Hit ) ShootBullet( hit, Ballistics.Damage, 0, ["shock"], hitboxTags: false );
 		return new ShotEffect( hit.EndPosition, hit.Hit, hit.Normal, hit.GameObject, hit.Surface );
 	}
 
-	ShotEffect[] FireBullets( Accuracy mode, float inaccuracy, int index, double firedAt )
+	ShotEffect[] FireBullets( Ray aim, Accuracy mode, float inaccuracy, int index )
 	{
-		var aim = AimAt( firedAt );
 		var axes = Rotation.LookAt( aim.Forward );
 		var volley = new ShotEffect[Ballistics.Pellets];
 		int count = 0;
@@ -131,7 +130,8 @@ public sealed partial class Firearm : PlayerController.IEvents
 	{
 		var index = RecoveredIndex( Time.NowDouble );
 		var inaccuracy = Taser ? 0 : Inaccuracy( mode );
-		ShotEffect[] volley = Taser ? [Discharge()] : FireBullets( mode, inaccuracy, (int)index, firedAt );
+		var aim = Taser ? AimRay : AimAt( firedAt );
+		ShotEffect[] volley = Taser ? [Discharge( aim )] : FireBullets( aim, mode, inaccuracy, (int)index );
 		Kick( mode, index, firedAt );
 		TimeSinceShoot = 0;
 
@@ -151,11 +151,9 @@ public sealed partial class Firearm : PlayerController.IEvents
 		}
 
 		var accurate = inaccuracy < AccurateThreshold;
-		// CS2 plays the warning on the shot that leaves a fifth of the magazine, then on each remaining shot.
+		// Include the boundary shot for observers. Only the shooter has the predicted magazine count.
 		var lowAmmo = IsHeld && UsesAmmo && ClipMaxSize > 1 && Rounds <= ClipMaxSize / 5;
-		if ( action != Gesture.Shoot || accurate || lowAmmo )
-			AlternateShot( volley, action, accurate, lowAmmo );
-		else ShootEffects( volley );
+		PlayVolley( volley, aim.Position, action, accurate, lowAmmo );
 	}
 
 	float RecoveryTime( Accuracy mode )

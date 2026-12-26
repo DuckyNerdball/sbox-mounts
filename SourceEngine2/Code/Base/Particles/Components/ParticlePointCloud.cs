@@ -6,6 +6,7 @@ namespace SourceEngine2.Base;
 [Hide]
 sealed class ParticlePointCloud : ParticleController
 {
+	[Property] public int ControlPoint { get; set; }
 	[Property] public Vector3[] Positions { get; set; }
 	[Property] public Vector3[] Velocities { get; set; }
 	[Property] public Vector3[] Normals { get; set; }
@@ -14,6 +15,7 @@ sealed class ParticlePointCloud : ParticleController
 	[Property] public float[] Sizes { get; set; }
 	[Property] public float[] Opacities { get; set; }
 	[Property] public bool Shuffle { get; set; }
+	[Property] public bool Stationary { get; set; }
 	[Property] public bool Reverse { get; set; }
 
 	int next;
@@ -22,6 +24,15 @@ sealed class ParticlePointCloud : ParticleController
 	{
 		base.OnEnabled();
 		next = 0;
+	}
+
+	protected override void OnAfterStep( float delta )
+	{
+		// Without BasicMovement a snapshot can supply velocity to its children
+		// while the source particles stay at their projected positions.
+		if ( !Stationary ) return;
+		foreach ( var particle in ParticleEffect.Particles )
+			particle.Position = particle.StartPosition;
 	}
 
 	protected override void OnParticleCreated( Particle p )

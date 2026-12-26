@@ -12,8 +12,10 @@ sealed partial class ParticleConverter
 
 	// World-origin drivers supply constant inputs to this effect and its children.
 	// Resolve them while building the prefab so instances only need the resulting settings.
-	public void ConfigureInputs( string name )
+	public void ConfigureInputs( string name, Dictionary<int, Vector3> inputs )
 	{
+		constants = inputs;
+		if ( name is null ) return;
 		var config = data.Entries( "m_controlPointConfigurations" ).FirstOrDefault( c =>
 			string.Equals( c.Text( "m_name" ), name, StringComparison.OrdinalIgnoreCase ) );
 		if ( config is null ) return;

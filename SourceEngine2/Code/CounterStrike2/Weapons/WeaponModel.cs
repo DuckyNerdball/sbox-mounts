@@ -128,9 +128,9 @@ public sealed partial class WeaponModel : BaseWeaponModel, Component.IAnimationE
 	}
 
 	// The arms and weapon run separate graphs but must select the same clip.
-	void ChooseVariation( string parameter )
+	void ChooseVariation( string parameter, int? choice = null )
 	{
-		float variation = Game.Random.Next( 1 << 20 );
+		float variation = choice ?? Game.Random.Next( 1 << 20 );
 		Arms.Animation.Parameters.TrySet( parameter, variation );
 		Renderer.Animation.Parameters.TrySet( parameter, variation );
 	}
@@ -138,7 +138,8 @@ public sealed partial class WeaponModel : BaseWeaponModel, Component.IAnimationE
 	internal bool Play( string action )
 	{
 		if ( !Arms.IsValid() ) return false;
-		if ( action is "draw" or "lookat01" ) ChooseVariation( "variation" );
+		if ( action == "draw" ) ChooseVariation( "variation", Weapon?.DrawVariation );
+		if ( action == "lookat01" ) ChooseVariation( "variation" );
 		if ( !Arms.Animation.Parameters.TryTrigger( action ) ) return false;
 		Renderer.Animation.Parameters.TryTrigger( action );
 		return true;
@@ -265,11 +266,12 @@ public sealed partial class WeaponModel : BaseWeaponModel, Component.IAnimationE
 	internal void Trace( BaseCombatWeapon.ShotEffect shot )
 	{
 		if ( !trace || !Tracer.IsValid() || shot.HitPosition == default ) return;
-		var origin = GetMuzzleTransform().WithScale( 1 );
+		var muzzle = Arms.IsValid() && MuzzleGameObject.IsValid() ? Renderer.GetAttachment( MuzzleGameObject.Name ) : null;
+		var origin = (muzzle ?? GetMuzzleTransform()).WithScale( 1 );
 		Spawn( Tracer, shot.Origin.HasValue ? origin.WithPosition( shot.Origin.Value ) : origin, target: shot.HitPosition );
 	}
 
-	internal static GameObject Spawn( GameObject prefab, Transform transform, GameObject parent = null, float? duration = null, Vector3? target = null )
+	internal static GameObject Spawn( GameObject prefab, Transform transform, GameObject parent = null, float? duration = null, Vector3? target = null, SkinnedModelRenderer view = null )
 	{
 		var go = prefab.Clone( new CloneConfig { Transform = transform, Parent = parent, StartEnabled = false } );
 		go.NetworkMode = NetworkMode.Never;
@@ -286,6 +288,15 @@ public sealed partial class WeaponModel : BaseWeaponModel, Component.IAnimationE
 		{
 			foreach ( var effect in go.GetComponentsInChildren<ITargetedEffect>( true ) )
 				effect.SetTarget( point );
+		}
+		if ( view.IsValid() )
+		{
+			foreach ( var sprite in go.GetComponentsInChildren<ParticleSpriteRenderer>( true ) )
+			{
+				sprite.RenderOptions.Game = false;
+				sprite.RenderOptions.Overlay = true;
+			}
+			go.AddComponent<ViewEffect>().Renderer = view;
 		}
 		go.Enabled = true;
 		return go;
@@ -318,6 +329,14 @@ public sealed partial class WeaponModel : BaseWeaponModel, Component.IAnimationE
 		StopLoop();
 	}
 
+	internal static bool IsLoop( string name ) => name.EndsWith( "Loop", StringComparison.OrdinalIgnoreCase );
+
+	internal void PlayLoop( string name )
+	{
+		StopLoop();
+		loop = WeaponLibrary.Sound( name )?.PlayLoop( GameObject ) ?? default;
+	}
+
 	internal void StopLoop()
 	{
 		loop.Stop();
@@ -339,13 +358,8 @@ public sealed partial class WeaponModel : BaseWeaponModel, Component.IAnimationE
 		{
 			if ( Weapon is Firearm { SilentReload: true, IsProxy: true } ) return;
 			var name = Field( cue, "m_name" );
-			if ( WeaponLibrary.Sound( name ) is not { } audio ) return;
-			if ( name.EndsWith( "Loop", StringComparison.OrdinalIgnoreCase ) )
-			{
-				loop.Stop();
-				loop = audio.PlayLoop( GameObject );
-			}
-			else audio.Play( WorldPosition, GameObject );
+			if ( IsLoop( name ) ) PlayLoop( name );
+			else WeaponLibrary.Sound( name )?.Play( WorldPosition, GameObject );
 			return;
 		}
 		if ( cue.Name != "CNmParticleEvent" ) return;
@@ -359,7 +373,21 @@ public sealed partial class WeaponModel : BaseWeaponModel, Component.IAnimationE
 		// Some last-round clips address the suppressed muzzle directly without a silenced tag.
 		if ( point is "muzzle_flash" or "muzzle_flash2" && anchor != MuzzleGameObject ) return;
 		if ( !anchor.IsValid() || Particle( cue ) is not { } effect ) return;
-		if ( shell ) Spawn( effect, anchor.WorldTransform.WithScale( 1 ) );
-		else Spawn( effect, global::Transform.Zero, anchor );
+		if ( shell ) Spawn( effect, (Renderer.GetAttachment( anchor.Name ) ?? anchor.WorldTransform).WithScale( 1 ) );
+		else Spawn( effect, global::Transform.Zero, anchor, view: Arms.IsValid() ? Renderer : null );
+	}
+}
+
+// The viewmodel has a non-uniform lens scale. Its generated attachment objects
+// lose that scale on the way back to local space. Sample the animated world point directly.
+[Hide]
+public sealed class ViewEffect : Component
+{
+	internal SkinnedModelRenderer Renderer { get; set; }
+
+	protected override void OnPreRender()
+	{
+		if ( Renderer.IsValid() && GameObject.Parent is { } anchor && Renderer.GetAttachment( anchor.Name ) is { } pose )
+			WorldPosition = pose.Position;
 	}
 }

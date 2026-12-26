@@ -12,6 +12,7 @@ namespace SourceEngine2.CounterStrike2;
 
 sealed class WeaponLibrary( Content content )
 {
+	internal Content Content => content;
 	internal const string SoundBank = "soundevents/game_sounds_weapons.vsndevts";
 
 	// The dedicated server needs the shot's audible range even though it never loads audio samples.
@@ -107,8 +108,13 @@ sealed class WeaponData( string name, KV data )
 	internal bool ShowCrosshair => data.GetValueOrDefault( "m_bShowCrosshair" ) is not false;
 	internal bool ReloadByShell => Flag( "m_bReloadsSingleShells" );
 	internal bool Knife => Type == "WEAPONTYPE_KNIFE";
-	internal int Reserve => Clip > 0 ? Int( "m_nPrimaryReserveAmmoMax" )
-		: Knife ? 0 : Name == "flashbang" ? 2 : 1;
+	// Equipment carry limits are server settings, separate from weapons.vdata.
+	internal int Reserve => Clip > 0 ? Int( "m_nPrimaryReserveAmmoMax" ) : Name switch
+	{
+		"healthshot" => 4,
+		"flashbang" => 2,
+		_ => Knife ? 0 : 1
+	};
 
 	internal string Text( string key ) => data.GetValueOrDefault( key ) as string;
 	internal bool Flag( string key ) => data.GetValueOrDefault( key ) is true;
